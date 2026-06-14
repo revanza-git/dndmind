@@ -51,6 +51,7 @@ docker-data/
 postgres-data/
 pgdata/
 volumes/
+data/srd/
 docker-compose.override.yml
 *.db
 *.sqlite

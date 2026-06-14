@@ -8,6 +8,9 @@ import {
   ChatContext,
   ChatResponse,
   Citation,
+  Combat,
+  Combatant,
+  CombatantInput,
   HookStatus,
   KnowledgeDocument,
   MemoryHook,
@@ -15,10 +18,12 @@ import {
   PartyCharacterEvent,
   PartyCharacterInput,
   PromptSuggestionMode,
+  RulesSearchMatch,
   Session,
   StructuredOutput,
   SuggestedAction,
   ToolCall,
+  addCombatant,
   archiveCampaign,
   clearSessionMemory,
   createCampaign,
@@ -34,6 +39,8 @@ import {
   deleteQuest,
   deleteSession,
   executeTool,
+  endCombat,
+  getActiveCombat,
   getCampaignMemory,
   getArchivedCampaigns,
   getCampaigns,
@@ -44,18 +51,23 @@ import {
   getSessions,
   generatePromptSuggestion,
   ingestDocument,
+  nextCombatTurn,
+  previousCombatTurn,
   saveEncounter,
   saveHook,
   saveLocation,
   saveNpc,
   saveQuest,
   sendChat,
+  searchRules,
   restoreCampaign,
+  startCombat,
   summarizeSession,
   updatePartyCharacter,
   updatePartyCharacterHp,
   updatePartyCharacterLevel,
   updateCampaign,
+  updateCombatant,
   updateHook,
   updateSession,
   uploadDocument
@@ -90,6 +102,7 @@ const navigationItems = [
   { label: "Command", targetId: "command-center" },
   { label: "Campaign Memory", targetId: "campaign-memory" },
   { label: "Campaign Knowledge", targetId: "rules-library" },
+  { label: "Combat", targetId: "combat" },
   { label: "Encounters", targetId: "encounters" },
   { label: "Session Prep", targetId: "session-prep" }
 ];
@@ -116,6 +129,7 @@ const acceptedDocumentExtensions = [".txt", ".md"];
 const maxDocumentUploadBytes = 2 * 1024 * 1024;
 const diceExpressionPattern = /^\s*(\d{1,2})d(\d{1,4})([+-]\d{1,4})?\s*$/i;
 const diceExamples = ["1d20", "2d6+3", "4d8-1"];
+const combatConditions = ["blinded", "charmed", "deafened", "frightened", "grappled", "incapacitated", "invisible", "paralyzed", "poisoned", "prone", "restrained", "stunned", "unconscious"];
 const emptyCampaignMemory: CampaignMemory = { npcs: [], quests: [], locations: [], encounters: [], events: [], hooks: [] };
 const preparedScenePrompt =
   "Create a table-ready next scene for this campaign. Use saved campaign memory, active session notes, party details, unresolved hooks, and the campaign tone. Include scene premise, opening narration, NPCs or factions involved, conflict, clues, encounter beats, scaling options, rewards, and suggested follow-up actions. Do not invent over saved facts; cite campaign memory when used.";
@@ -253,6 +267,10 @@ export default function Home() {
   const [isSavingParty, setIsSavingParty] = useState(false);
   const [isLoadingPartyHistory, setIsLoadingPartyHistory] = useState(false);
   const [partyStatus, setPartyStatus] = useState<string | null>(null);
+  const [combat, setCombat] = useState<Combat | null>(null);
+  const [isLoadingCombat, setIsLoadingCombat] = useState(false);
+  const [isSavingCombat, setIsSavingCombat] = useState(false);
+  const [combatStatus, setCombatStatus] = useState<string | null>(null);
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -277,6 +295,10 @@ export default function Home() {
   const [documentContent, setDocumentContent] = useState("");
   const [documentSourceType, setDocumentSourceType] = useState("rules");
   const [documentFileName, setDocumentFileName] = useState<string | null>(null);
+  const [rulesQuery, setRulesQuery] = useState("advantage");
+  const [rulesResults, setRulesResults] = useState<RulesSearchMatch[]>([]);
+  const [rulesSearchStatus, setRulesSearchStatus] = useState<string | null>(null);
+  const [isSearchingRules, setIsSearchingRules] = useState(false);
   const [diceExpression, setDiceExpression] = useState("1d20+5");
   const [manualToolCall, setManualToolCall] = useState<ToolCall | null>(null);
   const [isIngesting, setIsIngesting] = useState(false);
@@ -360,6 +382,9 @@ export default function Home() {
         resetCampaignChatState();
         setParty([]);
         setPartyEvents([]);
+        setCombat(null);
+        setCombatStatus(null);
+        setIsLoadingCombat(false);
         setDocuments([]);
         setSessions([]);
         setActiveSessionId(null);
@@ -427,6 +452,19 @@ export default function Home() {
       setDraftStatus("Draft saved locally");
     }
   }, [activeSessionId, campaignId, clientId, sessionNotes]);
+
+  useEffect(() => {
+    if (!campaignId) {
+      return;
+    }
+
+    setIsLoadingCombat(true);
+    setCombatStatus(null);
+    getActiveCombat(campaignId, activeSessionId)
+      .then(setCombat)
+      .catch((err: Error) => setError(err.message))
+      .finally(() => setIsLoadingCombat(false));
+  }, [activeSessionId, campaignId]);
 
   useEffect(() => {
     timelineEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -742,6 +780,54 @@ export default function Home() {
       setContext((current) => ({ ...current, useCampaignMemory: true }));
     }
     await handlePromptSuggestion(prompt.suggestionMode as PromptSuggestionMode);
+  }
+
+  async function handleRulesSearch(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault();
+    const query = rulesQuery.trim();
+    if (!query || isSearchingRules) {
+      return;
+    }
+
+    setIsSearchingRules(true);
+    setRulesSearchStatus(null);
+    setError(null);
+    try {
+      const response = await searchRules({ query, limit: 8 });
+      setRulesResults(response.matches);
+      setRulesSearchStatus(
+        response.matches.length
+          ? `${response.matches.length} SRD result${response.matches.length === 1 ? "" : "s"} from ${response.version ?? response.ruleset}.`
+          : "No loaded SRD rule matched that query."
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "DNDMind could not search the SRD rules. Please try again.";
+      setRulesSearchStatus(message);
+      setError(message);
+    } finally {
+      setIsSearchingRules(false);
+    }
+  }
+
+  function handleUseRulesResult(result: RulesSearchMatch) {
+    const citationLabel = [result.title, result.heading].filter(Boolean).join(" - ");
+    setMode("Rules");
+    setContext((current) => ({ ...current, useRules: true }));
+    setInput(
+      [
+        `Use this SRD citation to answer my rules question: ${citationLabel}.`,
+        `Source: ${result.ruleset} ${result.version}, ${result.path}.`,
+        "",
+        result.excerpt,
+        "",
+        "Question:"
+      ].join("\n")
+    );
+    setActiveNavigationItem("Command");
+    setActiveMobileWorkspaceTab("command");
+    window.setTimeout(() => {
+      document.getElementById("command-center")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 0);
   }
 
   async function handleLoadPreparedScene() {
@@ -1252,7 +1338,7 @@ export default function Home() {
     setError(null);
     try {
       if (activePartyPanel?.mode === "edit" && activePartyPanel.character) {
-        await updatePartyCharacter(activePartyPanel.character.id, input);
+        await updatePartyCharacter(campaignId, activePartyPanel.character.id, input);
         setPartyStatus("Character updated");
       } else {
         await createPartyCharacter(campaignId, input);
@@ -1271,7 +1357,7 @@ export default function Home() {
     setIsSavingParty(true);
     setError(null);
     try {
-      await deletePartyCharacter(character.id);
+      await deletePartyCharacter(campaignId, character.id);
       await refreshParty();
       setActivePartyPanel(null);
       setPartyStatus("Character archived");
@@ -1282,7 +1368,7 @@ export default function Home() {
     }
   }
 
-  async function handleSavePartyHp(input: { hpCurrent: number | null; tempHp: number | null; note: string }) {
+  async function handleSavePartyHp(input: { currentHp: number | null; tempHp: number | null; conditions: string[]; note: string }) {
     if (!activePartyPanel?.character) {
       return;
     }
@@ -1291,9 +1377,11 @@ export default function Home() {
     setError(null);
     try {
       await updatePartyCharacterHp({
+        campaignId,
         characterId: activePartyPanel.character.id,
-        hpCurrent: input.hpCurrent,
+        currentHp: input.currentHp,
         tempHp: input.tempHp,
+        conditions: input.conditions,
         note: input.note
       });
       await refreshParty();
@@ -1311,6 +1399,7 @@ export default function Home() {
     setError(null);
     try {
       await updatePartyCharacterLevel({
+        campaignId,
         characterId: character.id,
         level: nextLevel,
         note: `Level set from ${character.level} to ${nextLevel}.`
@@ -1333,6 +1422,7 @@ export default function Home() {
     setError(null);
     try {
       await createPartyCharacterEvent({
+        campaignId,
         characterId: activePartyPanel.character.id,
         eventType: "note_added",
         title: input.title,
@@ -1340,7 +1430,7 @@ export default function Home() {
         sessionId: activeSessionId
       });
       const [events, updatedEvents] = await Promise.all([
-        getPartyCharacterEvents(activePartyPanel.character.id),
+        getPartyCharacterEvents(campaignId, activePartyPanel.character.id),
         getRecentPartyEvents(campaignId)
       ]);
       setCharacterEvents(events);
@@ -1359,12 +1449,152 @@ export default function Home() {
     setIsLoadingPartyHistory(true);
     setError(null);
     try {
-      setCharacterEvents(await getPartyCharacterEvents(character.id));
+      setCharacterEvents(await getPartyCharacterEvents(campaignId, character.id));
     } catch (err) {
       setError(err instanceof Error ? err.message : "DNDMind could not load that character's history. Refresh the page and try again.");
     } finally {
       setIsLoadingPartyHistory(false);
     }
+  }
+
+  async function handleStartCombat() {
+    if (!campaignId) {
+      return;
+    }
+
+    setIsSavingCombat(true);
+    setCombatStatus(null);
+    setError(null);
+    try {
+      const started = await startCombat(campaignId, {
+        sessionId: activeSessionId,
+        name: activeSession ? `Session ${activeSession.sessionNumber} Combat` : "Active Combat"
+      });
+      setCombat(started);
+      setCombatStatus("Combat started");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "DNDMind could not start combat. Please try again.");
+    } finally {
+      setIsSavingCombat(false);
+    }
+  }
+
+  async function handleAddCombatant(input: CombatantInput) {
+    if (!combat) {
+      return;
+    }
+
+    setIsSavingCombat(true);
+    setCombatStatus(null);
+    setError(null);
+    try {
+      setCombat(await addCombatant(combat.id, input));
+      setCombatStatus("Combatant added");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "DNDMind could not add that combatant. Please try again.");
+    } finally {
+      setIsSavingCombat(false);
+    }
+  }
+
+  async function handleUpdateCombatant(combatantId: string, input: CombatantInput) {
+    setIsSavingCombat(true);
+    setCombatStatus(null);
+    setError(null);
+    try {
+      setCombat(await updateCombatant(combatantId, input));
+      setCombatStatus("Combatant updated");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "DNDMind could not update that combatant. Please try again.");
+    } finally {
+      setIsSavingCombat(false);
+    }
+  }
+
+  async function handleAddPartyToCombat(character: PartyCharacter) {
+    if (!combat) {
+      return;
+    }
+    await handleAddCombatant(combatantInputFromPartyCharacter(character));
+  }
+
+  async function handleNextTurn() {
+    if (!combat) {
+      return;
+    }
+    setIsSavingCombat(true);
+    setError(null);
+    try {
+      setCombat(await nextCombatTurn(combat.id));
+      setCombatStatus("Turn advanced");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "DNDMind could not advance combat. Please try again.");
+    } finally {
+      setIsSavingCombat(false);
+    }
+  }
+
+  async function handlePreviousTurn() {
+    if (!combat) {
+      return;
+    }
+    setIsSavingCombat(true);
+    setError(null);
+    try {
+      setCombat(await previousCombatTurn(combat.id));
+      setCombatStatus("Turn rewound");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "DNDMind could not rewind combat. Please try again.");
+    } finally {
+      setIsSavingCombat(false);
+    }
+  }
+
+  async function handleEndCombat() {
+    if (!combat) {
+      return;
+    }
+    const confirmed = window.confirm(`End ${combat.name}? Combatants stay in the ended combat record, but the table panel will clear.`);
+    if (!confirmed) {
+      return;
+    }
+
+    setIsSavingCombat(true);
+    setError(null);
+    try {
+      await endCombat(combat.id);
+      setCombat(null);
+      setCombatStatus("Combat ended");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "DNDMind could not end combat. Please try again.");
+    } finally {
+      setIsSavingCombat(false);
+    }
+  }
+
+  function combatantInputFromPartyCharacter(character: PartyCharacter): CombatantInput {
+    return {
+      name: character.name,
+      combatantType: "pc",
+      initiative: null,
+      hpCurrent: character.currentHp,
+      hpMax: character.maxHp,
+      tempHp: character.tempHp,
+      armorClass: character.armorClass,
+      conditions: character.conditions,
+      concentrating: false,
+      notes: character.notes,
+      sourceType: "party_character",
+      sourceId: character.id,
+      sourceMetadata: {
+        classSummary: character.classSummary,
+        ancestry: character.ancestry,
+        level: character.level,
+        initiativeModifier: character.initiativeModifier,
+        passivePerception: character.passivePerception,
+        snapshotCopiedAt: new Date().toISOString()
+      }
+    };
   }
 
   async function handleSuggestedAction(action: SuggestedAction) {
@@ -1447,11 +1677,11 @@ export default function Home() {
 
     return {
       name: text(payload.name) || "Generated Character",
-      className: nullableText(payload.classAndSubclass ?? payload.className),
-      race: nullableText(payload.ancestryOrSpecies ?? payload.race ?? payload.raceOrSpecies),
+      classSummary: nullableText(payload.classAndSubclass ?? payload.classSummary ?? payload.className),
+      ancestry: nullableText(payload.ancestryOrSpecies ?? payload.ancestry ?? payload.race ?? payload.raceOrSpecies),
       level,
-      hpCurrent,
-      hpMax,
+      currentHp: hpCurrent,
+      maxHp: hpMax,
       tempHp: firstIntegerFromUnknown([payload.tempHp, payload.temporaryHp], null),
       armorClass,
       initiativeModifier,
@@ -1664,6 +1894,8 @@ export default function Home() {
     setSessionSaveStatus(null);
     setDraftStatus(null);
     setMemory(emptyCampaignMemory);
+    setCombat(null);
+    setCombatStatus(null);
     setConversationId(null);
     setMessages([]);
     setLastResponse(null);
@@ -1870,8 +2102,56 @@ export default function Home() {
           </nav>
 
           <section id="rules-library" className="scroll-mt-4 mt-8 rounded-md border border-white/15 p-3">
-            <h2 className="text-sm font-semibold text-white">Campaign Knowledge</h2>
-            <p className="mt-1 text-xs leading-5 text-mist">Add rules, lore, NPCs, locations, quests, or session notes so DNDMind can cite entries from this campaign.</p>
+            <h2 className="text-sm font-semibold text-white">Rules</h2>
+            <p className="mt-1 text-xs leading-5 text-mist">Search the imported 2014 SRD 5.1 corpus. Official SRD rules are global and cited separately from campaign notes.</p>
+            <form onSubmit={handleRulesSearch} className="mt-3 flex gap-2">
+              <input
+                value={rulesQuery}
+                onChange={(event) => setRulesQuery(event.target.value)}
+                className="min-w-0 flex-1 rounded-md border border-white/15 bg-white/10 px-3 py-2 text-sm text-white placeholder:text-mist/70"
+                placeholder="Search SRD rules"
+              />
+              <button
+                type="submit"
+                disabled={isSearchingRules || !rulesQuery.trim()}
+                className="shrink-0 rounded-md bg-white px-3 py-2 text-sm font-semibold text-moss disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isSearchingRules ? "Searching" : "Search"}
+              </button>
+            </form>
+            {rulesSearchStatus && <p className="mt-2 text-xs leading-5 text-mist">{rulesSearchStatus}</p>}
+            <div className="mt-3 space-y-2">
+              {rulesResults.map((result) => (
+                <div key={result.chunkId} className="rounded-md bg-white/10 px-3 py-2 text-xs text-mist">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="break-words font-semibold text-white">
+                        {result.title}
+                        {result.heading ? ` - ${result.heading}` : ""}
+                      </p>
+                      <p className="mt-0.5">
+                        {[result.category, `${result.ruleset} ${result.version}`, result.path].filter(Boolean).join(" · ")}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleUseRulesResult(result)}
+                      className="shrink-0 rounded-md border border-white/15 px-2 py-1 text-[11px] font-semibold text-mist transition hover:border-copper hover:bg-white/10 hover:text-white"
+                    >
+                      Use
+                    </button>
+                  </div>
+                  <p className="mt-2 line-clamp-4 leading-5">{result.excerpt}</p>
+                  <p className="mt-2 text-[11px] text-mist/70">
+                    {result.citation.licenseName ?? "SRD license metadata"} · {result.citation.sourceUrl ?? "source URL stored with corpus"}
+                  </p>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-5 border-t border-white/10 pt-4">
+            <h3 className="text-sm font-semibold text-white">Campaign Knowledge</h3>
+            <p className="mt-1 text-xs leading-5 text-mist">Add lore, NPCs, locations, quests, homebrew, or session notes so DNDMind can cite entries from this campaign.</p>
             <form onSubmit={handleDocumentSubmit} className="mt-3 space-y-3">
               <input
                 value={documentTitle}
@@ -1962,6 +2242,7 @@ export default function Home() {
                   </div>
                 </div>
               ))}
+            </div>
             </div>
           </section>
 
@@ -2315,6 +2596,23 @@ export default function Home() {
             activeMobileWorkspaceTab === "notes" ? "block" : "hidden"
           }`}
         >
+          <section id="combat" className="scroll-mt-4">
+            <CombatPanel
+              combat={combat}
+              party={party}
+              isLoading={isLoadingCombat}
+              isSaving={isSavingCombat}
+              status={combatStatus}
+              onStart={handleStartCombat}
+              onAddCombatant={handleAddCombatant}
+              onUpdateCombatant={handleUpdateCombatant}
+              onAddPartyCharacter={handleAddPartyToCombat}
+              onNextTurn={handleNextTurn}
+              onPreviousTurn={handlePreviousTurn}
+              onEndCombat={handleEndCombat}
+            />
+          </section>
+
           <section id="encounters" className="scroll-mt-4">
             <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-copper">Saved Encounters</h2>
             <SavedEncountersSection
@@ -2649,6 +2947,302 @@ export default function Home() {
         </aside>
       </div>
     </main>
+  );
+}
+
+function CombatPanel({
+  combat,
+  party,
+  isLoading,
+  isSaving,
+  status,
+  onStart,
+  onAddCombatant,
+  onUpdateCombatant,
+  onAddPartyCharacter,
+  onNextTurn,
+  onPreviousTurn,
+  onEndCombat
+}: {
+  combat: Combat | null;
+  party: PartyCharacter[];
+  isLoading: boolean;
+  isSaving: boolean;
+  status: string | null;
+  onStart: () => void;
+  onAddCombatant: (input: CombatantInput) => Promise<void>;
+  onUpdateCombatant: (combatantId: string, input: CombatantInput) => Promise<void>;
+  onAddPartyCharacter: (character: PartyCharacter) => Promise<void>;
+  onNextTurn: () => void;
+  onPreviousTurn: () => void;
+  onEndCombat: () => void;
+}) {
+  const [isAdding, setIsAdding] = useState(false);
+  const [editingCombatantId, setEditingCombatantId] = useState<string | null>(null);
+  const activeIds = new Set(
+    combat?.combatants
+      .filter((combatant) => combatant.sourceType === "party_character" && combatant.sourceId)
+      .map((combatant) => combatant.sourceId as string) ?? []
+  );
+  const currentCombatant = combat
+    ? combat.combatants.find((combatant) => combatant.id === combat.currentCombatantId) ?? combat.combatants[combat.currentTurnIndex] ?? null
+    : null;
+
+  useEffect(() => {
+    if (!combat) {
+      setIsAdding(false);
+      setEditingCombatantId(null);
+      return;
+    }
+    if (editingCombatantId && !combat.combatants.some((combatant) => combatant.id === editingCombatantId)) {
+      setEditingCombatantId(null);
+    }
+  }, [combat, editingCombatantId]);
+
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-copper">Combat</h2>
+        {combat ? (
+          <button type="button" onClick={onEndCombat} disabled={isSaving} className="rounded-md border border-ember/30 px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-ember transition hover:border-ember hover:bg-ember hover:text-white disabled:cursor-not-allowed disabled:opacity-50">
+            End
+          </button>
+        ) : (
+          <button type="button" onClick={onStart} disabled={isSaving || isLoading} className="rounded-md bg-copper px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-white shadow-sm transition hover:bg-ember disabled:cursor-not-allowed disabled:opacity-50">
+            {isSaving ? "Starting" : "Start"}
+          </button>
+        )}
+      </div>
+
+      <div className="mt-3 rounded-lg border border-moss/15 bg-white shadow-sm">
+        {isLoading && <p className="px-3 py-3 text-sm text-moss/70">Loading active combat...</p>}
+        {!isLoading && !combat && (
+          <div className="p-3 text-sm leading-6 text-moss/75">
+            <p>No active combat for this campaign/session.</p>
+            <button type="button" onClick={onStart} disabled={isSaving} className="mt-3 rounded-md border border-copper px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-copper transition hover:bg-copper hover:text-white disabled:cursor-not-allowed disabled:opacity-50">
+              Start Combat
+            </button>
+          </div>
+        )}
+        {!isLoading && combat && (
+          <div>
+            <div className="border-b border-moss/10 bg-parchment/45 px-3 py-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="break-words text-sm font-semibold text-ink">{combat.name}</p>
+                  <p className="mt-1 text-xs font-semibold uppercase tracking-[0.12em] text-moss/60">Round {combat.roundNumber} · {combat.combatants.length} combatants</p>
+                </div>
+                <div className="flex shrink-0 gap-1.5">
+                  <button type="button" onClick={onPreviousTurn} disabled={isSaving || combat.combatants.length === 0} aria-label="Previous turn" title="Previous turn" className="h-8 w-8 rounded-md border border-moss/20 text-sm font-semibold text-moss hover:border-copper disabled:cursor-not-allowed disabled:opacity-50">
+                    {"<"}
+                  </button>
+                  <button type="button" onClick={onNextTurn} disabled={isSaving || combat.combatants.length === 0} aria-label="Next turn" title="Next turn" className="h-8 w-8 rounded-md bg-ink text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">
+                    {">"}
+                  </button>
+                </div>
+              </div>
+              {currentCombatant && <p className="mt-2 rounded-md bg-white px-3 py-2 text-xs font-semibold text-moss">Up now: <span className="text-ink">{currentCombatant.name}</span></p>}
+            </div>
+
+            {party.length > 0 && (
+              <div className="border-b border-moss/10 px-3 py-3">
+                <p className="text-xs font-semibold uppercase tracking-[0.14em] text-copper">Add PCs</p>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {party.map((character) => (
+                    <button key={character.id} type="button" onClick={() => onAddPartyCharacter(character)} disabled={isSaving || activeIds.has(character.id)} className="rounded-md border border-moss/15 px-2 py-1 text-xs font-semibold text-moss transition hover:border-copper disabled:cursor-not-allowed disabled:opacity-50">
+                      {activeIds.has(character.id) ? "Added" : character.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="divide-y divide-moss/10">
+              {combat.combatants.length === 0 && <p className="px-3 py-3 text-sm text-moss/70">Add PCs, NPCs, or monsters to build the initiative order.</p>}
+              {combat.combatants.map((combatant, index) => (
+                <CombatantRow
+                  key={combatant.id}
+                  combatant={combatant}
+                  index={index}
+                  isCurrent={combatant.id === combat.currentCombatantId}
+                  isEditing={editingCombatantId === combatant.id}
+                  isSaving={isSaving}
+                  onEdit={() => setEditingCombatantId(combatant.id)}
+                  onCancel={() => setEditingCombatantId(null)}
+                  onSave={async (input) => {
+                    await onUpdateCombatant(combatant.id, input);
+                    setEditingCombatantId(null);
+                  }}
+                />
+              ))}
+            </div>
+
+            <div className="border-t border-moss/10 p-3">
+              <button type="button" onClick={() => setIsAdding((current) => !current)} disabled={isSaving} className="w-full rounded-md border border-moss/20 px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-moss transition hover:border-copper disabled:cursor-not-allowed disabled:opacity-50">
+                {isAdding ? "Close Add Form" : "Add NPC / Monster"}
+              </button>
+              {isAdding && (
+                <CombatantForm
+                  isSaving={isSaving}
+                  submitLabel="Add Combatant"
+                  onSubmit={async (input) => {
+                    await onAddCombatant(input);
+                    setIsAdding(false);
+                  }}
+                />
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {status && <p className="mt-2 rounded-md bg-mist px-3 py-2 text-xs font-semibold text-moss">{status}</p>}
+    </div>
+  );
+}
+
+function CombatantRow({
+  combatant,
+  index,
+  isCurrent,
+  isEditing,
+  isSaving,
+  onEdit,
+  onCancel,
+  onSave
+}: {
+  combatant: Combatant;
+  index: number;
+  isCurrent: boolean;
+  isEditing: boolean;
+  isSaving: boolean;
+  onEdit: () => void;
+  onCancel: () => void;
+  onSave: (input: CombatantInput) => Promise<void>;
+}) {
+  const hpLabel = combatant.hpCurrent === null && combatant.hpMax === null ? "HP -" : `${combatant.hpCurrent ?? "-"}/${combatant.hpMax ?? "-"}`;
+  const conditionLabel = combatant.conditions.length ? combatant.conditions.join(", ") : "No conditions";
+
+  return (
+    <div className={isCurrent ? "bg-copper/10" : "bg-white"}>
+      <div className="px-3 py-3">
+        <div className="grid grid-cols-[2rem_minmax(0,1fr)_auto] items-start gap-2">
+          <div className={`flex h-8 w-8 items-center justify-center rounded-md text-xs font-bold ${isCurrent ? "bg-copper text-white" : "bg-parchment text-moss"}`}>{index + 1}</div>
+          <div className="min-w-0">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <p className="break-words text-sm font-semibold text-ink">{combatant.name}</p>
+              <span className="rounded-full bg-mist px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-moss">{combatant.combatantType}</span>
+              {combatant.concentrating && <span className="rounded-full bg-copper/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-copper">Conc.</span>}
+            </div>
+            <p className="mt-1 text-xs leading-5 text-moss/75">Init {combatant.initiative ?? "-"} · HP {hpLabel}{combatant.tempHp ? ` +${combatant.tempHp} temp` : ""} · AC {combatant.armorClass ?? "-"}</p>
+            <p className="mt-1 line-clamp-2 text-xs leading-5 text-moss/65">{conditionLabel}{combatant.notes ? ` · ${combatant.notes}` : ""}</p>
+          </div>
+          <button type="button" onClick={isEditing ? onCancel : onEdit} disabled={isSaving} className="rounded-md border border-moss/15 px-2 py-1 text-xs font-semibold text-moss hover:border-copper disabled:cursor-not-allowed disabled:opacity-50">
+            {isEditing ? "Close" : "Edit"}
+          </button>
+        </div>
+        {isEditing && <CombatantForm combatant={combatant} isSaving={isSaving} submitLabel="Save" onSubmit={onSave} />}
+      </div>
+    </div>
+  );
+}
+
+function CombatantForm({
+  combatant,
+  isSaving,
+  submitLabel,
+  onSubmit
+}: {
+  combatant?: Combatant;
+  isSaving: boolean;
+  submitLabel: string;
+  onSubmit: (input: CombatantInput) => Promise<void>;
+}) {
+  const [form, setForm] = useState({
+    name: combatant?.name ?? "",
+    combatantType: combatant?.combatantType ?? "monster",
+    initiative: combatant?.initiative?.toString() ?? "",
+    hpCurrent: combatant?.hpCurrent?.toString() ?? "",
+    hpMax: combatant?.hpMax?.toString() ?? "",
+    tempHp: combatant?.tempHp?.toString() ?? "",
+    armorClass: combatant?.armorClass?.toString() ?? "",
+    notes: combatant?.notes ?? "",
+    concentrating: combatant?.concentrating ?? false
+  });
+  const [conditions, setConditions] = useState<string[]>(combatant?.conditions ?? []);
+
+  function updateField(key: keyof typeof form, value: string | boolean) {
+    setForm((current) => ({ ...current, [key]: value }));
+  }
+
+  function toggleCondition(condition: string) {
+    setConditions((current) => current.includes(condition) ? current.filter((item) => item !== condition) : [...current, condition]);
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await onSubmit({
+      name: form.name.trim(),
+      combatantType: form.combatantType as CombatantInput["combatantType"],
+      initiative: numberOrNull(form.initiative),
+      hpCurrent: numberOrNull(form.hpCurrent),
+      hpMax: numberOrNull(form.hpMax),
+      tempHp: numberOrNull(form.tempHp),
+      armorClass: numberOrNull(form.armorClass),
+      conditions,
+      concentrating: form.concentrating,
+      notes: form.notes.trim() || null,
+      sourceType: combatant?.sourceType ?? null,
+      sourceId: combatant?.sourceId ?? null,
+      sourceMetadata: combatant?.sourceMetadata ?? {}
+    });
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="mt-3 space-y-3 rounded-md border border-moss/10 bg-parchment/45 p-3">
+      <div className="grid grid-cols-2 gap-2">
+        <label className="col-span-2 text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+          Name
+          <input value={form.name} onChange={(event) => updateField("name", event.target.value)} className="mt-1 w-full rounded-md border border-moss/20 bg-white px-3 py-2 text-sm normal-case tracking-normal text-ink" required />
+        </label>
+        <label className="text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+          Type
+          <select value={form.combatantType} onChange={(event) => updateField("combatantType", event.target.value)} className="mt-1 w-full rounded-md border border-moss/20 bg-white px-2 py-2 text-sm normal-case tracking-normal text-ink">
+            <option value="pc">PC</option>
+            <option value="npc">NPC</option>
+            <option value="monster">Monster</option>
+          </select>
+        </label>
+        <FormField label="Initiative" type="number" value={form.initiative} onChange={(value) => updateField("initiative", value)} />
+        <FormField label="HP" type="number" min={0} value={form.hpCurrent} onChange={(value) => updateField("hpCurrent", value)} />
+        <FormField label="Max HP" type="number" min={0} value={form.hpMax} onChange={(value) => updateField("hpMax", value)} />
+        <FormField label="Temp HP" type="number" min={0} value={form.tempHp} onChange={(value) => updateField("tempHp", value)} />
+        <FormField label="AC" type="number" min={0} value={form.armorClass} onChange={(value) => updateField("armorClass", value)} />
+      </div>
+      <label className="flex items-center gap-2 rounded-md bg-white px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-moss">
+        <input type="checkbox" checked={form.concentrating} onChange={(event) => updateField("concentrating", event.target.checked)} className="h-4 w-4 rounded border-moss/20 text-copper" />
+        Concentrating
+      </label>
+      <div>
+        <p className="text-xs font-semibold uppercase tracking-[0.12em] text-copper">Conditions</p>
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {combatConditions.map((condition) => (
+            <button key={condition} type="button" onClick={() => toggleCondition(condition)} aria-pressed={conditions.includes(condition)} className={`rounded-md border px-2 py-1 text-[11px] font-semibold uppercase tracking-[0.08em] transition ${conditions.includes(condition) ? "border-copper bg-copper text-white" : "border-moss/15 bg-white text-moss hover:border-copper"}`}>
+              {condition}
+            </button>
+          ))}
+        </div>
+      </div>
+      <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+        Notes
+        <textarea value={form.notes} onChange={(event) => updateField("notes", event.target.value)} rows={2} className="mt-1 w-full resize-none rounded-md border border-moss/20 bg-white px-3 py-2 text-sm normal-case tracking-normal text-ink" />
+      </label>
+      <div className="flex justify-end">
+        <button type="submit" disabled={isSaving || !form.name.trim()} className="rounded-md bg-copper px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-white disabled:cursor-not-allowed disabled:opacity-50">
+          {isSaving ? "Saving" : submitLabel}
+        </button>
+      </div>
+    </form>
   );
 }
 
@@ -3074,10 +3668,11 @@ function ContextBadge({ label }: { label: string }) {
 function CitationSection({ citations }: { citations: Citation[] }) {
   return (
     <section>
-      <SectionHeader eyebrow="Campaign Context Used" title="What DNDMind considered" />
+      <SectionHeader eyebrow="Context Used" title="What DNDMind considered" />
       <div className="mt-3 flex flex-wrap gap-2">
         {citations.map((citation, index) => {
           const sourceLabel = citationLabel(citation);
+          const sourceDetail = [citation.category, citation.ruleset && citation.version ? `${citation.ruleset} ${citation.version}` : null, citation.path].filter(Boolean).join(" · ");
           return (
             <span
               key={`${citation.chunkId ?? citation.documentId ?? index}`}
@@ -3086,6 +3681,7 @@ function CitationSection({ citations }: { citations: Citation[] }) {
               <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-copper">{sourceLabel}</span>
               <span className="mt-1 font-semibold text-ink">{citation.title ?? citation.source ?? "Campaign source"}</span>
               {citation.heading && <span className="text-xs text-moss/65">{citation.heading}</span>}
+              {sourceDetail && <span className="mt-1 max-w-md break-words text-[11px] text-moss/60">{sourceDetail}</span>}
             </span>
           );
         })}
@@ -3709,7 +4305,7 @@ function PartyPanel({
   onClose: () => void;
   onSaveCharacter: (input: PartyCharacterInput) => void;
   onDeleteCharacter: (character: PartyCharacter) => void;
-  onSaveHp: (input: { hpCurrent: number | null; tempHp: number | null; note: string }) => void;
+  onSaveHp: (input: { currentHp: number | null; tempHp: number | null; conditions: string[]; note: string }) => void;
   onLevelChange: (character: PartyCharacter, nextLevel: number) => void;
   onCreateNote: (input: { title: string; description: string }) => void;
 }) {
@@ -3852,15 +4448,17 @@ function PartyCharacterCard({
   onLevelChange: (character: PartyCharacter, nextLevel: number) => void;
 }) {
   const [isConfirmingArchive, setIsConfirmingArchive] = useState(false);
-  const hpLabel = character.hpCurrent === null && character.hpMax === null
+  const hpLabel = character.currentHp === null && character.maxHp === null
     ? "HP not set"
-    : `HP ${character.hpCurrent ?? "-"}/${character.hpMax ?? "-"}`;
+    : `HP ${character.currentHp ?? "-"}/${character.maxHp ?? "-"}`;
   const tempLabel = character.tempHp ? ` +${character.tempHp} temp` : "";
   const detail = [
     `Level ${character.level}`,
-    character.race,
-    character.className
+    character.ancestry,
+    character.classSummary
   ].filter(Boolean).join(" ");
+  const keySaves = character.savingThrowProficiencies.length ? character.savingThrowProficiencies.join(", ") : "Saves -";
+  const conditionLabel = character.conditions.length ? character.conditions.join(", ") : "No conditions";
   const detailsId = `party-details-${character.id}`;
 
   return (
@@ -3881,7 +4479,10 @@ function PartyCharacterCard({
           <div className="min-w-0">
             <p className="break-words font-semibold text-ink">{character.name}</p>
             <p className="mt-1 text-sm text-moss/75">{detail || "Player character"}</p>
-            <p className="mt-2 text-xs leading-5 text-moss/70">{hpLabel}{tempLabel}</p>
+            <p className="mt-2 text-xs leading-5 text-moss/70">
+              {hpLabel}{tempLabel} · PP {character.passivePerception ?? "-"} · {keySaves}
+            </p>
+            <p className="mt-1 text-xs leading-5 text-moss/60">{conditionLabel}</p>
           </div>
           <div className="flex shrink-0 flex-col items-end gap-2">
             <span className="rounded-full bg-mist px-2.5 py-1 text-xs font-semibold text-moss">
@@ -3901,14 +4502,23 @@ function PartyCharacterCard({
               <p className="font-semibold text-ink">{hpLabel}{tempLabel}</p>
             </div>
             <div className="rounded-md bg-parchment/80 px-3 py-2">
-              <p className="font-semibold text-ink">Init {formatModifier(character.initiativeModifier ?? 0)}</p>
+              <p className="font-semibold text-ink">AC {character.armorClass ?? "-"}</p>
             </div>
             <div className="rounded-md bg-parchment/80 px-3 py-2">
-              <p className="font-semibold text-ink">Passive {character.passivePerception ?? "-"}</p>
+              <p className="font-semibold text-ink">PP {character.passivePerception ?? "-"} · PI {character.passiveInsight ?? "-"} · PInv {character.passiveInvestigation ?? "-"}</p>
             </div>
             <div className="rounded-md bg-parchment/80 px-3 py-2">
-              <p className="font-semibold text-ink">Level {character.level}</p>
+              <p className="font-semibold text-ink">Speed {character.speed ?? "-"}</p>
             </div>
+          </div>
+
+          <div className="grid gap-2 text-xs">
+            <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Saves:</span> {keySaves}</p>
+            {character.skillProficiencies.length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Skills:</span> {character.skillProficiencies.join(", ")}</p>}
+            {character.languages.length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Languages:</span> {character.languages.join(", ")}</p>}
+            {character.senses.length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Senses:</span> {character.senses.join(", ")}</p>}
+            {character.spellcasting && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Spellcasting:</span> {character.spellcasting}</p>}
+            {Object.keys(character.limitedResources ?? {}).length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Resources:</span> {resourceSummary(character.limitedResources)}</p>}
           </div>
 
           {character.conditions.length > 0 && (
@@ -3982,15 +4592,28 @@ function PartyCharacterForm({
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
   const [form, setForm] = useState({
     name: character?.name ?? "",
-    className: character?.className ?? "",
-    race: character?.race ?? "",
+    playerName: character?.playerName ?? "",
+    ancestry: character?.ancestry ?? "",
+    classSummary: character?.classSummary ?? "",
     level: String(character?.level ?? 1),
-    hpCurrent: character?.hpCurrent?.toString() ?? "",
-    hpMax: character?.hpMax?.toString() ?? "",
+    currentHp: character?.currentHp?.toString() ?? "",
+    maxHp: character?.maxHp?.toString() ?? "",
     tempHp: character?.tempHp?.toString() ?? "",
     armorClass: character?.armorClass?.toString() ?? "",
     initiativeModifier: character?.initiativeModifier?.toString() ?? "",
     passivePerception: character?.passivePerception?.toString() ?? "",
+    passiveInsight: character?.passiveInsight?.toString() ?? "",
+    passiveInvestigation: character?.passiveInvestigation?.toString() ?? "",
+    savingThrowProficiencies: commaText(character?.savingThrowProficiencies),
+    skillProficiencies: commaText(character?.skillProficiencies),
+    languages: commaText(character?.languages),
+    senses: commaText(character?.senses),
+    speed: character?.speed ?? "",
+    spellcasting: character?.spellcasting ?? "",
+    limitedResources: JSON.stringify(character?.limitedResources ?? {}, null, 2),
+    conditions: commaText(character?.conditions),
+    deathSaveSuccesses: character?.deathSaveSuccesses?.toString() ?? "",
+    deathSaveFailures: character?.deathSaveFailures?.toString() ?? "",
     notes: character?.notes ?? ""
   });
 
@@ -4002,17 +4625,30 @@ function PartyCharacterForm({
     event.preventDefault();
     onSubmit({
       name: form.name.trim(),
-      className: form.className.trim() || null,
-      race: form.race.trim() || null,
+      playerName: form.playerName.trim() || null,
+      ancestry: form.ancestry.trim() || null,
+      classSummary: form.classSummary.trim() || null,
       level: numberOrDefault(form.level, 1),
-      hpCurrent: numberOrNull(form.hpCurrent),
-      hpMax: numberOrNull(form.hpMax),
-      tempHp: numberOrNull(form.tempHp),
       armorClass: numberOrNull(form.armorClass),
+      maxHp: numberOrNull(form.maxHp),
+      currentHp: numberOrNull(form.currentHp),
+      tempHp: numberOrNull(form.tempHp),
       initiativeModifier: numberOrNull(form.initiativeModifier),
       passivePerception: numberOrNull(form.passivePerception),
-      conditions: character?.conditions ?? [],
-      notes: form.notes.trim() || null
+      passiveInsight: numberOrNull(form.passiveInsight),
+      passiveInvestigation: numberOrNull(form.passiveInvestigation),
+      savingThrowProficiencies: splitCommaList(form.savingThrowProficiencies),
+      skillProficiencies: splitCommaList(form.skillProficiencies),
+      languages: splitCommaList(form.languages),
+      senses: splitCommaList(form.senses),
+      speed: form.speed.trim() || null,
+      spellcasting: form.spellcasting.trim() || null,
+      limitedResources: jsonRecordOrEmpty(form.limitedResources),
+      conditions: splitCommaList(form.conditions),
+      deathSaveSuccesses: numberOrNull(form.deathSaveSuccesses),
+      deathSaveFailures: numberOrNull(form.deathSaveFailures),
+      notes: form.notes.trim() || null,
+      metadata: character?.metadata ?? {}
     });
   }
 
@@ -4020,16 +4656,47 @@ function PartyCharacterForm({
     <form onSubmit={handleSubmit} className="mt-4 space-y-3">
       <div className="grid gap-2 sm:grid-cols-2">
         <FormField label="Name" value={form.name} onChange={(value) => updateField("name", value)} required />
-        <FormField label="Class" value={form.className} onChange={(value) => updateField("className", value)} />
-        <FormField label="Race" value={form.race} onChange={(value) => updateField("race", value)} />
+        <FormField label="Player" value={form.playerName} onChange={(value) => updateField("playerName", value)} />
+        <FormField label="Ancestry" value={form.ancestry} onChange={(value) => updateField("ancestry", value)} />
+        <FormField label="Class Summary" value={form.classSummary} onChange={(value) => updateField("classSummary", value)} />
         <FormField label="Level" type="number" min={1} value={form.level} onChange={(value) => updateField("level", value)} />
-        <FormField label="Current HP" type="number" min={0} value={form.hpCurrent} onChange={(value) => updateField("hpCurrent", value)} />
-        <FormField label="Max HP" type="number" min={0} value={form.hpMax} onChange={(value) => updateField("hpMax", value)} />
-        <FormField label="Temp HP" type="number" min={0} value={form.tempHp} onChange={(value) => updateField("tempHp", value)} />
         <FormField label="AC" type="number" min={0} value={form.armorClass} onChange={(value) => updateField("armorClass", value)} />
+        <FormField label="Max HP" type="number" min={0} value={form.maxHp} onChange={(value) => updateField("maxHp", value)} />
+        <FormField label="Current HP" type="number" min={0} value={form.currentHp} onChange={(value) => updateField("currentHp", value)} />
+        <FormField label="Temp HP" type="number" min={0} value={form.tempHp} onChange={(value) => updateField("tempHp", value)} />
         <FormField label="Initiative Modifier" type="number" value={form.initiativeModifier} onChange={(value) => updateField("initiativeModifier", value)} />
         <FormField label="Passive Perception" type="number" min={0} value={form.passivePerception} onChange={(value) => updateField("passivePerception", value)} />
+        <FormField label="Passive Insight" type="number" min={0} value={form.passiveInsight} onChange={(value) => updateField("passiveInsight", value)} />
+        <FormField label="Passive Investigation" type="number" min={0} value={form.passiveInvestigation} onChange={(value) => updateField("passiveInvestigation", value)} />
+        <FormField label="Speed" value={form.speed} onChange={(value) => updateField("speed", value)} />
+        <FormField label="Conditions" value={form.conditions} onChange={(value) => updateField("conditions", value)} />
+        <FormField label="Death Saves +" type="number" min={0} max={3} value={form.deathSaveSuccesses} onChange={(value) => updateField("deathSaveSuccesses", value)} />
+        <FormField label="Death Saves -" type="number" min={0} max={3} value={form.deathSaveFailures} onChange={(value) => updateField("deathSaveFailures", value)} />
       </div>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <FormField label="Saving Throws" value={form.savingThrowProficiencies} onChange={(value) => updateField("savingThrowProficiencies", value)} />
+        <FormField label="Skill Proficiencies" value={form.skillProficiencies} onChange={(value) => updateField("skillProficiencies", value)} />
+        <FormField label="Languages" value={form.languages} onChange={(value) => updateField("languages", value)} />
+        <FormField label="Senses" value={form.senses} onChange={(value) => updateField("senses", value)} />
+      </div>
+      <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+        Spellcasting
+        <textarea
+          value={form.spellcasting}
+          onChange={(event) => updateField("spellcasting", event.target.value)}
+          rows={2}
+          className="mt-1 w-full resize-none rounded-md border border-moss/20 px-3 py-2 text-sm normal-case tracking-normal text-ink"
+        />
+      </label>
+      <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+        Limited Resources JSON
+        <textarea
+          value={form.limitedResources}
+          onChange={(event) => updateField("limitedResources", event.target.value)}
+          rows={2}
+          className="mt-1 w-full resize-none rounded-md border border-moss/20 px-3 py-2 font-mono text-xs normal-case tracking-normal text-ink"
+        />
+      </label>
       <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
         Notes
         <textarea
@@ -4076,26 +4743,28 @@ function HpUpdateForm({
 }: {
   character: PartyCharacter;
   isSaving: boolean;
-  onSubmit: (input: { hpCurrent: number | null; tempHp: number | null; note: string }) => void;
+  onSubmit: (input: { currentHp: number | null; tempHp: number | null; conditions: string[]; note: string }) => void;
 }) {
-  const [hpCurrent, setHpCurrent] = useState(character.hpCurrent?.toString() ?? "");
+  const [currentHp, setCurrentHp] = useState(character.currentHp?.toString() ?? "");
   const [tempHp, setTempHp] = useState(character.tempHp?.toString() ?? "");
+  const [conditions, setConditions] = useState(commaText(character.conditions));
   const [note, setNote] = useState("");
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    onSubmit({ hpCurrent: numberOrNull(hpCurrent), tempHp: numberOrNull(tempHp), note });
+    onSubmit({ currentHp: numberOrNull(currentHp), tempHp: numberOrNull(tempHp), conditions: splitCommaList(conditions), note });
   }
 
   return (
     <form onSubmit={handleSubmit} className="mt-4 space-y-3">
       <div className="rounded-md bg-parchment/80 px-3 py-2 text-sm text-moss">
-        Current maximum: {character.hpMax ?? "-"} HP. Temp HP is tracked separately for encounter context.
+        Current maximum: {character.maxHp ?? "-"} HP. Temp HP is tracked separately for encounter context.
       </div>
       <div className="grid gap-2 sm:grid-cols-2">
-        <FormField label="Current HP" type="number" min={0} value={hpCurrent} onChange={setHpCurrent} />
+        <FormField label="Current HP" type="number" min={0} value={currentHp} onChange={setCurrentHp} />
         <FormField label="Temp HP" type="number" min={0} value={tempHp} onChange={setTempHp} />
       </div>
+      <FormField label="Conditions" value={conditions} onChange={setConditions} />
       <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
         Note
         <input
@@ -4195,7 +4864,7 @@ function PartyEventDelta({ event }: { event: PartyCharacterEvent }) {
   const after = object(event.afterState);
   const changes = [
     fieldChange("Level", before.level, after.level),
-    fieldChange("HP", before.hpCurrent, after.hpCurrent),
+    fieldChange("HP", before.currentHp, after.currentHp),
     fieldChange("Temp HP", before.tempHp, after.tempHp),
     fieldChange("AC", before.armorClass, after.armorClass)
   ].filter(Boolean);
@@ -4213,7 +4882,8 @@ function FormField({
   onChange,
   type = "text",
   required = false,
-  min
+  min,
+  max
 }: {
   label: string;
   value: string;
@@ -4221,6 +4891,7 @@ function FormField({
   type?: string;
   required?: boolean;
   min?: number;
+  max?: number;
 }) {
   return (
     <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
@@ -4228,6 +4899,7 @@ function FormField({
       <input
         type={type}
         min={min}
+        max={max}
         required={required}
         value={value}
         onChange={(event) => onChange(event.target.value)}
@@ -4477,6 +5149,37 @@ function numberOrDefault(value: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed >= 1 ? parsed : fallback;
 }
 
+function commaText(values?: string[] | null) {
+  return values?.filter(Boolean).join(", ") ?? "";
+}
+
+function splitCommaList(value: string): string[] {
+  return value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .filter((item, index, all) => all.findIndex((candidate) => candidate.toLowerCase() === item.toLowerCase()) === index);
+}
+
+function jsonRecordOrEmpty(value: string): Record<string, unknown> {
+  if (!value.trim()) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+function resourceSummary(resources: Record<string, unknown>) {
+  const parts = Object.entries(resources)
+    .map(([key, value]) => `${splitCamelCase(key)} ${String(value)}`)
+    .slice(0, 5);
+  return parts.length ? parts.join(", ") : "-";
+}
+
 function formatEventDate(value: string) {
   return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(new Date(value));
 }
@@ -4489,6 +5192,12 @@ function fieldChange(label: string, before: unknown, after: unknown) {
 }
 
 function citationLabel(citation: Citation) {
+  if (citation.citationType === "rules" || citation.source === "rules" || citation.ruleset) {
+    return "SRD Rule Reference";
+  }
+  if (citation.source === "campaign_memory") {
+    return "Campaign Memory";
+  }
   const haystack = `${citation.source ?? ""} ${citation.title ?? ""} ${citation.heading ?? ""}`.toLowerCase();
   if (haystack.includes("homebrew")) {
     return "Homebrew Reference";

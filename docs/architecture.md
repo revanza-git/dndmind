@@ -28,6 +28,8 @@ flowchart LR
 ```text
 Next.js Frontend
   command center UI
+  SRD rules search panel
+  dense Party Snapshot panel for table-facing PC facts
   campaign create, edit, archive, and restore controls
   Campaign Knowledge upload and template UI
   session notes workflow
@@ -37,7 +39,8 @@ Next.js Frontend
 
 ASP.NET Core API
   public HTTP boundary for the browser
-  campaign, party, session, memory, and document endpoints
+  campaign, party snapshot, session, memory, and document endpoints
+  rules search and local/admin ingestion proxy endpoints
   prompt suggestion, recap, and image-generation proxy endpoints
   campaign archive filtering and restore flow
   demo seed hydration per browser client owner
@@ -50,7 +53,8 @@ FastAPI AI Worker
   guarded campaign response tone as style-only prompt context
   tabletop RPG scope guard and redirect suggestions
   upload sanitization before document chunking and embedding
-  rules, homebrew, and campaign memory retrieval
+  versioned SRD rules ingestion and retrieval
+  homebrew and campaign memory retrieval
   prompt suggestions and campaign recap generation
   session summary extraction
   context-toggle-aware deterministic tool execution
@@ -59,7 +63,9 @@ FastAPI AI Worker
 
 PostgreSQL + pgvector
   campaign source of truth
+  client-owned party member snapshots
   relational memory tables
+  versioned global rules sources, documents, and chunks
   knowledge documents and vector chunks
   conversation and tool-call audit trail
 ```
@@ -99,13 +105,15 @@ This split is useful for a portfolio project because it demonstrates a realistic
 - Campaign archive is soft state (`archived_at`), so normal campaign lists stay tidy without deleting data.
 - Demo memory is copied per browser client owner on first access to preserve local profile isolation while keeping the seeded walkthrough useful.
 - Uploaded Campaign Knowledge is capped and sanitized as plain text before chunking so indexing remains bounded and safe for local demos.
-- Rules and Homebrew retrieval are intentionally separate, so custom table mechanics only affect answers when Homebrew context is enabled.
+- Versioned SRD rules retrieval is intentionally separate from Campaign Knowledge, so official rules can be cited globally while custom table mechanics only affect answers when Homebrew context is enabled.
 - PostgreSQL + pgvector keeps the stack simple compared with a separate vector database, but large-scale retrieval would eventually need more tuning.
 - The sample eval cases and unit tests cover the deterministic quality layer; a full automated eval runner is a clear next step.
 
 ## Data Model Highlights
 
-- `campaigns`, `sessions`, and `party_characters` hold campaign setup, archive state, and party context.
-- `knowledge_documents` and `knowledge_chunks` store rules, homebrew, and memory RAG content.
+- `campaigns`, `sessions`, and `party_characters` hold campaign setup, archive state, and client-owned party snapshots.
+- Party snapshots are compact 5e table state, not a full character builder; combatants copied from party members are snapshots and do not silently sync HP back.
+- `rules_sources`, `rules_documents`, and `rules_chunks` store global versioned SRD rules content and citation metadata.
+- `knowledge_documents` and `knowledge_chunks` store campaign uploads, homebrew, and memory RAG content.
 - `ai_conversations`, `ai_messages`, and `ai_tool_calls` preserve AI interactions.
 - `npcs`, `quests`, `locations`, `encounters`, `hooks`, and `memory_events` turn session notes and structured outputs into reusable campaign memory.

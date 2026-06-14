@@ -26,6 +26,14 @@ services:
     environment:
       MOCK_LLM: ${MOCK_LLM:-true}
       MOCK_EMBEDDINGS: ${MOCK_EMBEDDINGS:-true}
+      SRD_IMPORT_PATH: ${SRD_IMPORT_PATH:-/data/srd/2014-5.1}
+      SRD_RULESET: ${SRD_RULESET:-dnd5e}
+      SRD_VERSION: ${SRD_VERSION:-2014-srd-5.1}
+      SRD_TITLE: ${SRD_TITLE:-D&D 5e SRD 5.1}
+      SRD_LICENSE_NAME: ${SRD_LICENSE_NAME:-Creative Commons Attribution 4.0 International}
+      SRD_LICENSE_URL: ${SRD_LICENSE_URL:-https://creativecommons.org/licenses/by/4.0/}
+      SRD_SOURCE_URL: ${SRD_SOURCE_URL:-https://github.com/oldmanumby/dnd.srd.5.1}
+      ALLOW_SRD_IMPORT_PATH_OVERRIDE: ${ALLOW_SRD_IMPORT_PATH_OVERRIDE:-false}
       LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
@@ -59,6 +67,7 @@ services:
       - "8001:8001"
     volumes:
       - ${ADC_HOST_DIR:-./.gcloud}:/gcloud:ro
+      - ${SRD_HOST_DIR:-./data/srd/2014-5.1}:/data/srd/2014-5.1:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health').read()"]
       interval: 10s

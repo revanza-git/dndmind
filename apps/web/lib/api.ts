@@ -21,34 +21,60 @@ export type PartyCharacter = {
   id: string;
   campaignId: string;
   name: string;
-  className: string | null;
-  race: string | null;
+  playerName: string | null;
+  ancestry: string | null;
+  classSummary: string | null;
   level: number;
-  hpCurrent: number | null;
-  hpMax: number | null;
-  tempHp: number | null;
   armorClass: number | null;
+  maxHp: number | null;
+  currentHp: number | null;
+  tempHp: number | null;
   initiativeModifier: number | null;
   passivePerception: number | null;
+  passiveInsight: number | null;
+  passiveInvestigation: number | null;
+  savingThrowProficiencies: string[];
+  skillProficiencies: string[];
+  languages: string[];
+  senses: string[];
+  speed: string | null;
+  spellcasting: string | null;
+  limitedResources: Record<string, unknown>;
   conditions: string[];
+  deathSaveSuccesses: number | null;
+  deathSaveFailures: number | null;
   notes: string | null;
+  metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
 };
 
 export type PartyCharacterInput = {
   name: string;
-  className?: string | null;
-  race?: string | null;
+  playerName?: string | null;
+  ancestry?: string | null;
+  classSummary?: string | null;
   level: number;
-  hpCurrent?: number | null;
-  hpMax?: number | null;
-  tempHp?: number | null;
   armorClass?: number | null;
+  maxHp?: number | null;
+  currentHp?: number | null;
+  tempHp?: number | null;
   initiativeModifier?: number | null;
   passivePerception?: number | null;
+  passiveInsight?: number | null;
+  passiveInvestigation?: number | null;
+  savingThrowProficiencies?: string[];
+  skillProficiencies?: string[];
+  languages?: string[];
+  senses?: string[];
+  speed?: string | null;
+  spellcasting?: string | null;
+  limitedResources?: Record<string, unknown>;
   conditions?: string[];
+  deathSaveSuccesses?: number | null;
+  deathSaveFailures?: number | null;
   notes?: string | null;
+  metadata?: Record<string, unknown>;
 };
 
 export type PartyCharacterEvent = {
@@ -62,6 +88,60 @@ export type PartyCharacterEvent = {
   afterState: Record<string, unknown> | null;
   sessionId: string | null;
   createdAt: string;
+};
+
+export type CombatantType = "pc" | "npc" | "monster";
+
+export type Combatant = {
+  id: string;
+  combatId: string;
+  combatantType: CombatantType;
+  name: string;
+  initiative: number | null;
+  turnOrder: number;
+  hpCurrent: number | null;
+  hpMax: number | null;
+  tempHp: number | null;
+  armorClass: number | null;
+  conditions: string[];
+  concentrating: boolean;
+  notes: string | null;
+  sourceType: string | null;
+  sourceId: string | null;
+  sourceMetadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type Combat = {
+  id: string;
+  campaignId: string;
+  sessionId: string | null;
+  name: string;
+  roundNumber: number;
+  currentTurnIndex: number;
+  currentCombatantId: string | null;
+  metadata: Record<string, unknown>;
+  startedAt: string;
+  endedAt: string | null;
+  updatedAt: string;
+  combatants: Combatant[];
+};
+
+export type CombatantInput = {
+  name: string;
+  combatantType?: CombatantType;
+  initiative?: number | null;
+  hpCurrent?: number | null;
+  hpMax?: number | null;
+  tempHp?: number | null;
+  armorClass?: number | null;
+  conditions?: string[];
+  concentrating?: boolean;
+  notes?: string | null;
+  sourceType?: string | null;
+  sourceId?: string | null;
+  sourceMetadata?: Record<string, unknown> | null;
 };
 
 export type Session = {
@@ -177,8 +257,48 @@ export type Citation = {
   heading?: string | null;
   chunkId?: string;
   documentId?: string;
+  ruleset?: string;
+  version?: string;
+  category?: string | null;
+  path?: string;
+  licenseName?: string | null;
+  licenseUrl?: string | null;
+  sourceUrl?: string | null;
+  citationType?: string;
   score?: number;
   snippet?: string;
+};
+
+export type RulesSearchMatch = {
+  chunkId: string;
+  documentId: string;
+  title: string;
+  category: string | null;
+  heading: string | null;
+  excerpt: string;
+  ruleset: string;
+  version: string;
+  path: string;
+  score: number | null;
+  citation: Citation;
+};
+
+export type RulesSearchResponse = {
+  query: string;
+  ruleset: string;
+  version: string | null;
+  matches: RulesSearchMatch[];
+};
+
+export type RulesIngestResponse = {
+  sourceId: string;
+  ruleset: string;
+  version: string;
+  documentCount: number;
+  chunkCount: number;
+  changedDocumentCount: number;
+  embeddingModel: string;
+  mockEmbeddings: boolean;
 };
 
 export type KnowledgeDocument = {
@@ -459,8 +579,8 @@ export async function createPartyCharacter(campaignId: string, input: PartyChara
   return response.json();
 }
 
-export async function updatePartyCharacter(characterId: string, input: PartyCharacterInput): Promise<PartyCharacter> {
-  const response = await apiFetch(`/api/party/${characterId}`, {
+export async function updatePartyCharacter(campaignId: string, characterId: string, input: PartyCharacterInput): Promise<PartyCharacter> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/party/${characterId}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input)
@@ -471,23 +591,25 @@ export async function updatePartyCharacter(characterId: string, input: PartyChar
   return response.json();
 }
 
-export async function deletePartyCharacter(characterId: string): Promise<void> {
-  const response = await apiFetch(`/api/party/${characterId}`, { method: "DELETE" });
+export async function deletePartyCharacter(campaignId: string, characterId: string): Promise<void> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/party/${characterId}`, { method: "DELETE" });
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not remove that character. Please try again."));
   }
 }
 
 export async function updatePartyCharacterHp(input: {
+  campaignId: string;
   characterId: string;
-  hpCurrent: number | null;
+  currentHp: number | null;
   tempHp: number | null;
+  conditions?: string[];
   note?: string;
 }): Promise<PartyCharacter> {
-  const response = await apiFetch(`/api/party/${input.characterId}/hp`, {
+  const response = await apiFetch(`/api/campaigns/${input.campaignId}/party/${input.characterId}/hp`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ hpCurrent: input.hpCurrent, tempHp: input.tempHp, note: input.note ?? null })
+    body: JSON.stringify({ currentHp: input.currentHp, tempHp: input.tempHp, conditions: input.conditions ?? null, note: input.note ?? null })
   });
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not update HP. Please try again."));
@@ -496,11 +618,12 @@ export async function updatePartyCharacterHp(input: {
 }
 
 export async function updatePartyCharacterLevel(input: {
+  campaignId: string;
   characterId: string;
   level: number;
   note?: string;
 }): Promise<PartyCharacter> {
-  const response = await apiFetch(`/api/party/${input.characterId}/level`, {
+  const response = await apiFetch(`/api/campaigns/${input.campaignId}/party/${input.characterId}/level`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ level: input.level, note: input.note ?? null })
@@ -512,13 +635,14 @@ export async function updatePartyCharacterLevel(input: {
 }
 
 export async function createPartyCharacterEvent(input: {
+  campaignId: string;
   characterId: string;
   eventType: string;
   title?: string;
   description?: string;
   sessionId?: string | null;
 }): Promise<PartyCharacterEvent> {
-  const response = await apiFetch(`/api/party/${input.characterId}/events`, {
+  const response = await apiFetch(`/api/campaigns/${input.campaignId}/party/${input.characterId}/events`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input)
@@ -529,8 +653,8 @@ export async function createPartyCharacterEvent(input: {
   return response.json();
 }
 
-export async function getPartyCharacterEvents(characterId: string): Promise<PartyCharacterEvent[]> {
-  const response = await apiFetch(`/api/party/${characterId}/events`, { cache: "no-store" });
+export async function getPartyCharacterEvents(campaignId: string, characterId: string): Promise<PartyCharacterEvent[]> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/party/${characterId}/events`, { cache: "no-store" });
   if (!response.ok) {
     throw new Error("DNDMind could not load that character's history. Refresh the page and try again.");
   }
@@ -541,6 +665,78 @@ export async function getRecentPartyEvents(campaignId: string): Promise<PartyCha
   const response = await apiFetch(`/api/campaigns/${campaignId}/party/events`, { cache: "no-store" });
   if (!response.ok) {
     throw new Error("DNDMind could not load the party history. Refresh the page and try again.");
+  }
+  return response.json();
+}
+
+export async function getActiveCombat(campaignId: string, sessionId?: string | null): Promise<Combat | null> {
+  const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
+  const response = await apiFetch(`/api/campaigns/${campaignId}/combat/active${query}`, { cache: "no-store" });
+  if (response.status === 204) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not load active combat. Please try again."));
+  }
+  return response.json();
+}
+
+export async function startCombat(campaignId: string, input: { sessionId?: string | null; name?: string | null }): Promise<Combat> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/combat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessionId: input.sessionId ?? null, name: input.name ?? null })
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not start combat. Please try again."));
+  }
+  return response.json();
+}
+
+export async function addCombatant(combatId: string, input: CombatantInput): Promise<Combat> {
+  const response = await apiFetch(`/api/combats/${combatId}/combatants`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not add that combatant. Please try again."));
+  }
+  return response.json();
+}
+
+export async function updateCombatant(combatantId: string, input: CombatantInput): Promise<Combat> {
+  const response = await apiFetch(`/api/combatants/${combatantId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not update that combatant. Please try again."));
+  }
+  return response.json();
+}
+
+export async function nextCombatTurn(combatId: string): Promise<Combat> {
+  const response = await apiFetch(`/api/combats/${combatId}/next-turn`, { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not advance combat. Please try again."));
+  }
+  return response.json();
+}
+
+export async function previousCombatTurn(combatId: string): Promise<Combat> {
+  const response = await apiFetch(`/api/combats/${combatId}/previous-turn`, { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not rewind combat. Please try again."));
+  }
+  return response.json();
+}
+
+export async function endCombat(combatId: string): Promise<Combat> {
+  const response = await apiFetch(`/api/combats/${combatId}/end`, { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not end combat. Please try again."));
   }
   return response.json();
 }
@@ -762,6 +958,47 @@ export async function generateImage(input: ImageGenerationRequest): Promise<Imag
     throw new Error(image.error || "DNDMind could not generate an image. Please try again.");
   }
   return image;
+}
+
+export async function searchRules(input: {
+  query: string;
+  ruleset?: string | null;
+  version?: string | null;
+  limit?: number;
+}): Promise<RulesSearchResponse> {
+  const response = await apiFetch("/api/rules/search", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not search the SRD rules. Please try again."));
+  }
+
+  return response.json();
+}
+
+export async function ingestRules(input: {
+  importPath?: string | null;
+  ruleset?: string | null;
+  version?: string | null;
+  title?: string | null;
+  licenseName?: string | null;
+  licenseUrl?: string | null;
+  sourceUrl?: string | null;
+} = {}): Promise<RulesIngestResponse> {
+  const response = await apiFetch("/api/rules/ingest", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not import the SRD rules corpus. Please check the mounted markdown path."));
+  }
+
+  return response.json();
 }
 
 export async function executeTool(input: {

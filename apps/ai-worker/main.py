@@ -31,6 +31,7 @@ from rag.retriever import (
     search_memory as retrieve_memory,
     search_rules as retrieve_rules,
 )
+from rag.rules import ingest_rules_corpus, search_rules_corpus, serialize_rules_match
 
 
 app = FastAPI(title="DNDMind AI Worker", version="0.1.0")
@@ -56,6 +57,11 @@ class PartyCharacter(BaseModel):
     id: UUID
     campaignId: UUID
     name: str
+    playerName: str | None = None
+    ancestry: str | None = None
+    classSummary: str | None = None
+    maxHp: int | None = None
+    currentHp: int | None = None
     className: str | None = None
     race: str | None = None
     level: int
@@ -65,8 +71,54 @@ class PartyCharacter(BaseModel):
     armorClass: int | None = None
     initiativeModifier: int | None = None
     passivePerception: int | None = None
+    passiveInsight: int | None = None
+    passiveInvestigation: int | None = None
+    savingThrowProficiencies: list[str] = Field(default_factory=list)
+    skillProficiencies: list[str] = Field(default_factory=list)
+    languages: list[str] = Field(default_factory=list)
+    senses: list[str] = Field(default_factory=list)
+    speed: str | None = None
+    spellcasting: str | None = None
+    limitedResources: dict[str, Any] = Field(default_factory=dict)
     conditions: list[str] = Field(default_factory=list)
+    deathSaveSuccesses: int | None = None
+    deathSaveFailures: int | None = None
     notes: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class Combatant(BaseModel):
+    id: UUID
+    combatId: UUID
+    combatantType: Literal["pc", "npc", "monster"] = "monster"
+    name: str
+    initiative: int | None = None
+    turnOrder: int = 0
+    hpCurrent: int | None = None
+    hpMax: int | None = None
+    tempHp: int | None = None
+    armorClass: int | None = None
+    conditions: list[str] = Field(default_factory=list)
+    concentrating: bool = False
+    notes: str | None = None
+    sourceType: str | None = None
+    sourceId: UUID | None = None
+    sourceMetadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ActiveCombat(BaseModel):
+    id: UUID
+    campaignId: UUID
+    sessionId: UUID | None = None
+    name: str
+    roundNumber: int = 1
+    currentTurnIndex: int = 0
+    currentCombatantId: UUID | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    startedAt: str | None = None
+    endedAt: str | None = None
+    updatedAt: str | None = None
+    combatants: list[Combatant] = Field(default_factory=list)
 
 
 class ChatSession(BaseModel):
@@ -89,6 +141,7 @@ class ChatRequest(BaseModel):
     campaign: Campaign
     party: list[PartyCharacter] = Field(default_factory=list)
     session: ChatSession | None = None
+    activeCombat: ActiveCombat | None = None
 
 
 class ChatResponse(BaseModel):
@@ -106,6 +159,55 @@ class SearchRequest(BaseModel):
     clientOwnerId: str | None = None
     query: str
     limit: int = 5
+
+
+class RulesSearchRequest(BaseModel):
+    query: str
+    ruleset: str | None = None
+    version: str | None = None
+    limit: int = 5
+
+
+class RulesSearchMatch(BaseModel):
+    chunkId: str
+    documentId: str
+    title: str
+    category: str | None = None
+    heading: str | None = None
+    excerpt: str
+    ruleset: str
+    version: str
+    path: str
+    score: float | None = None
+    citation: dict[str, Any]
+
+
+class RulesSearchResponse(BaseModel):
+    query: str
+    ruleset: str
+    version: str | None = None
+    matches: list[RulesSearchMatch] = Field(default_factory=list)
+
+
+class RulesIngestRequest(BaseModel):
+    importPath: str | None = None
+    ruleset: str | None = None
+    version: str | None = None
+    title: str | None = None
+    licenseName: str | None = None
+    licenseUrl: str | None = None
+    sourceUrl: str | None = None
+
+
+class RulesIngestResponse(BaseModel):
+    sourceId: UUID
+    ruleset: str
+    version: str
+    documentCount: int
+    chunkCount: int
+    changedDocumentCount: int
+    embeddingModel: str
+    mockEmbeddings: bool
 
 
 class IngestDocumentRequest(BaseModel):
@@ -199,6 +301,20 @@ class ToolExecuteResponse(BaseModel):
     error: str | None = None
 
 
+class CombatHelperRequest(BaseModel):
+    campaignId: UUID
+    clientOwnerId: str | None = None
+    question: str | None = None
+    activeCombat: ActiveCombat | None = None
+
+
+class CombatHelperResponse(BaseModel):
+    summary: str
+    currentTurn: dict[str, Any] | None = None
+    suggestedAction: str | None = None
+    citations: list[dict[str, Any]] = Field(default_factory=list)
+
+
 PromptSuggestionMode = Literal["auto", "rules", "npc", "character", "encounter", "recap", "summarize"]
 ResolvedPromptSuggestionMode = Literal["rules", "npc", "character", "encounter", "recap", "summarize"]
 StructuredImageOutputType = Literal["npc", "character", "encounter"]
@@ -275,6 +391,47 @@ def health() -> dict[str, str | bool]:
         "imageGenerationEnabled": image_generation_enabled(),
         "imageProvider": image_provider(),
     }
+
+
+@app.post("/rules/ingest", response_model=RulesIngestResponse)
+def ingest_rules(request: RulesIngestRequest) -> RulesIngestResponse:
+    try:
+        result = ingest_rules_corpus(
+            import_path=request.importPath,
+            ruleset=request.ruleset,
+            version=request.version,
+            title=request.title,
+            license_name=request.licenseName,
+            license_url=request.licenseUrl,
+            source_url=request.sourceUrl,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=friendly_provider_error(str(exc))) from exc
+
+    return RulesIngestResponse(**result)
+
+
+@app.post("/rules/search", response_model=RulesSearchResponse)
+def rules_search(request: RulesSearchRequest) -> RulesSearchResponse:
+    if not request.query.strip():
+        raise HTTPException(status_code=400, detail="query is required.")
+
+    try:
+        rows = search_rules_corpus(request.query, request.limit, request.ruleset, request.version)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=friendly_provider_error(str(exc))) from exc
+
+    matches = [RulesSearchMatch(**serialize_rules_match(row)) for row in rows]
+    resolved_ruleset = matches[0].ruleset if matches else (request.ruleset or "dnd5e")
+    resolved_version = matches[0].version if matches else request.version
+    return RulesSearchResponse(
+        query=request.query,
+        ruleset=resolved_ruleset,
+        version=resolved_version,
+        matches=matches,
+    )
 
 
 @app.post("/ai/chat", response_model=ChatResponse)
@@ -377,6 +534,18 @@ def execute_tool_endpoint(request: ToolExecuteRequest) -> ToolExecuteResponse:
     }
     response = execute_manual_tool(request.toolName, request.arguments, context)
     return ToolExecuteResponse(**response)
+
+
+@app.post("/combat/helper", response_model=CombatHelperResponse)
+def combat_helper(request: CombatHelperRequest) -> CombatHelperResponse:
+    summary, current_turn, suggested_action = build_combat_helper(request.activeCombat, request.question or "")
+    citations = _combat_rules_citations(request.question or "")
+    return CombatHelperResponse(
+        summary=summary,
+        currentTurn=current_turn,
+        suggestedAction=suggested_action or None,
+        citations=citations,
+    )
 
 
 @app.post("/prompt-suggestions", response_model=PromptSuggestionResponse)
@@ -596,14 +765,19 @@ def mock_chat_response(request: ChatRequest) -> ChatResponse:
     tool_section = _format_tool_section(tool_calls)
     structured_section = _format_structured_section(structured_output)
     party_section = f"Party snapshot: {party_line}.\n\n" if party_line is not None else ""
+    combat_section = _format_combat_section(request.activeCombat, request.message)
     tone_section = _format_campaign_tone_section(request)
+    party_fact_answer = _party_fact_answer(request)
+    fact_prefix = f"{party_fact_answer}\n\n" if party_fact_answer else ""
 
     answer = (
+        f"{fact_prefix}"
         f"Mode: {request.mode}. For {request.campaign.name}, I would handle this as a DM co-pilot request: "
         f"'{request.message}'.\n\n"
         f"{tone_section}"
         f"Available context: {', '.join(enabled_context) if enabled_context else 'none'}.\n"
         f"{party_section}"
+        f"{combat_section}"
         "Confirmed memory and rules results are treated as established context. Creative suggestions should build on them without replacing them."
         f"{tool_section}"
         f"{structured_section}"
@@ -618,6 +792,130 @@ def mock_chat_response(request: ChatRequest) -> ChatResponse:
         structuredOutput=structured_output,
         suggestedActions=suggested_actions,
     )
+
+
+def _format_combat_section(combat: ActiveCombat | None, message: str) -> str:
+    if combat is None or combat.endedAt:
+        return ""
+
+    if not combat.combatants:
+        return f"Active combat: {combat.name}, round {combat.roundNumber}. No combatants are registered yet.\n\n"
+
+    ordered = combat.combatants
+    current = _current_combatant(combat)
+    order = ", ".join(_format_combatant_snapshot(combatant, combatant.id == combat.currentCombatantId) for combatant in ordered[:12])
+    lines = [
+        f"Active combat: {combat.name}, round {combat.roundNumber}.",
+        f"Initiative order: {order}.",
+    ]
+    if current:
+        lines.append(f"Current turn: {_format_combatant_snapshot(current, True)}.")
+        suggestion = _suggest_monster_action(current, combat, message)
+        if suggestion:
+            lines.append(f"Suggested action: {suggestion}")
+    return "\n".join(lines) + "\n\n"
+
+
+def build_combat_helper(combat: ActiveCombat | None, question: str = "") -> tuple[str, dict[str, Any] | None, str]:
+    if combat is None or combat.endedAt:
+        return "No active combat is currently tracked for this campaign/session.", None, ""
+    if not combat.combatants:
+        return f"{combat.name} is active at round {combat.roundNumber}, but no combatants have been added yet.", None, ""
+
+    current = _current_combatant(combat)
+    summary = (
+        f"{combat.name}: round {combat.roundNumber}, {len(combat.combatants)} combatants. "
+        + "Turn order: "
+        + ", ".join(_format_combatant_snapshot(combatant, combatant.id == combat.currentCombatantId) for combatant in combat.combatants)
+        + "."
+    )
+    current_payload = current.model_dump(mode="json") if current else None
+    suggested_action = _suggest_monster_action(current, combat, question) if current else ""
+    return summary, current_payload, suggested_action
+
+
+def _combat_rules_citations(question: str) -> list[dict[str, Any]]:
+    if not _looks_like_combat_rules_question(question):
+        return []
+    try:
+        rows = search_rules_corpus(question, limit=3)
+    except (RuntimeError, ValueError):
+        return []
+    return [row["citation"] for row in rows if row.get("citation")]
+
+
+def _looks_like_combat_rules_question(question: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(condition|conditions|concentration|action economy|action|bonus action|reaction|movement|grapple|restrained|poisoned|stunned|prone|incapacitated)\b",
+            question,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _current_combatant(combat: ActiveCombat) -> Combatant | None:
+    if combat.currentCombatantId:
+        for combatant in combat.combatants:
+            if combatant.id == combat.currentCombatantId:
+                return combatant
+    if 0 <= combat.currentTurnIndex < len(combat.combatants):
+        return combat.combatants[combat.currentTurnIndex]
+    return combat.combatants[0] if combat.combatants else None
+
+
+def _format_combatant_snapshot(combatant: Combatant, is_current: bool = False) -> str:
+    hp = ""
+    if combatant.hpCurrent is not None or combatant.hpMax is not None:
+        hp = f", HP {combatant.hpCurrent if combatant.hpCurrent is not None else '-'}/{combatant.hpMax if combatant.hpMax is not None else '-'}"
+        if combatant.tempHp:
+            hp += f" +{combatant.tempHp} temp"
+    ac = f", AC {combatant.armorClass}" if combatant.armorClass is not None else ""
+    conditions = f", conditions: {', '.join(combatant.conditions)}" if combatant.conditions else ""
+    concentration = ", concentrating" if combatant.concentrating else ""
+    marker = "current: " if is_current else ""
+    initiative = f" init {combatant.initiative}" if combatant.initiative is not None else " init unset"
+    return f"{marker}{combatant.name} ({combatant.combatantType},{initiative}{hp}{ac}{conditions}{concentration})"
+
+
+def _suggest_monster_action(combatant: Combatant, combat: ActiveCombat, message: str) -> str:
+    if combatant.combatantType not in {"monster", "npc"}:
+        return ""
+
+    metadata = combatant.sourceMetadata or {}
+    actions = metadata.get("actions") if isinstance(metadata.get("actions"), list) else []
+    action_names: list[str] = []
+    for action in actions:
+        if isinstance(action, dict):
+            action_name = str(action.get("name") or "").strip()
+        elif isinstance(action, str):
+            action_name = action.strip()
+        else:
+            action_name = ""
+        if action_name:
+            action_names.append(action_name)
+    wounded_pcs = [
+        target for target in combat.combatants
+        if target.combatantType == "pc" and target.hpCurrent is not None and target.hpMax and target.hpCurrent <= max(1, target.hpMax // 2)
+    ]
+    frontline = next((target for target in combat.combatants if target.combatantType == "pc"), None)
+    target = wounded_pcs[0] if wounded_pcs else frontline
+    action = action_names[0] if action_names else _fallback_monster_action(combatant.name, message)
+    target_text = f" against {target.name}" if target else ""
+    return f"{combatant.name} uses {action}{target_text}, then repositions to pressure the party without changing the tracked state automatically."
+
+
+def _fallback_monster_action(name: str, message: str) -> str:
+    lower = f"{name} {message}".lower()
+    if "goblin" in lower or "scout" in lower or "archer" in lower:
+        return "a ranged attack from cover"
+    if "wolf" in lower:
+        return "a pack attack on the most isolated target"
+    if "zombie" in lower or "skeleton" in lower:
+        return "a direct attack on the nearest living target"
+    if "caster" in lower or "mage" in lower or "cult fanatic" in lower:
+        return "a control spell or cantrip while protecting concentration"
+    return "its strongest available attack"
 
 
 def mock_prompt_suggestion(request: PromptSuggestionRequest) -> PromptSuggestionResponse:
@@ -767,16 +1065,91 @@ def _format_campaign_tone_section(request: ChatRequest) -> str:
 
 
 def _format_party_member(pc: PartyCharacter) -> str:
-    ancestry = f" {pc.race}" if pc.race else ""
-    class_name = f" {pc.className}" if pc.className else ""
+    ancestry_value = pc.ancestry or pc.race
+    class_value = pc.classSummary or pc.className
+    current_hp = pc.currentHp if pc.currentHp is not None else pc.hpCurrent
+    max_hp = pc.maxHp if pc.maxHp is not None else pc.hpMax
+    ancestry = f" {ancestry_value}" if ancestry_value else ""
+    class_name = f" {class_value}" if class_value else ""
     hp = ""
-    if pc.hpCurrent is not None and pc.hpMax is not None:
-        hp = f", HP {pc.hpCurrent}/{pc.hpMax}"
+    if current_hp is not None and max_hp is not None:
+        hp = f", HP {current_hp}/{max_hp}"
         if pc.tempHp:
             hp += f" +{pc.tempHp} temp"
     ac = f", AC {pc.armorClass}" if pc.armorClass is not None else ""
+    passives = []
+    if pc.passivePerception is not None:
+        passives.append(f"passive Perception {pc.passivePerception}")
+    if pc.passiveInsight is not None:
+        passives.append(f"passive Insight {pc.passiveInsight}")
+    if pc.passiveInvestigation is not None:
+        passives.append(f"passive Investigation {pc.passiveInvestigation}")
+    passive_text = f", {', '.join(passives)}" if passives else ""
+    saves = f", saves: {', '.join(pc.savingThrowProficiencies)}" if pc.savingThrowProficiencies else ""
+    languages = f", languages: {', '.join(pc.languages)}" if pc.languages else ""
+    conditions = f", conditions: {', '.join(pc.conditions)}" if pc.conditions else ""
     notes = f", notes: {pc.notes}" if pc.notes else ""
-    return f"{pc.name} level {pc.level}{ancestry}{class_name}{hp}{ac}{notes}"
+    return f"{pc.name} level {pc.level}{ancestry}{class_name}{hp}{ac}{passive_text}{saves}{languages}{conditions}{notes}"
+
+
+def _party_fact_answer(request: ChatRequest) -> str | None:
+    if not request.context.usePartyInfo:
+        return None
+    question = request.message.lower()
+    if not re.search(r"\b(passive perception|low on hp|speak|language|save|saving throw)\b", question):
+        return None
+    if not request.party:
+        return "No party members are registered, so I do not have party facts to compare."
+    if "passive perception" in question and re.search(r"\b(highest|best|top|most)\b", question):
+        ranked = [member for member in request.party if member.passivePerception is not None]
+        if not ranked:
+            return "No party members have passive Perception recorded."
+        best = max(ranked, key=lambda member: member.passivePerception or 0)
+        ties = [member.name for member in ranked if member.passivePerception == best.passivePerception]
+        return f"Highest passive Perception: {', '.join(ties)} at {best.passivePerception}."
+    if "low on hp" in question or "low hp" in question or "wounded" in question:
+        tracked = []
+        for member in request.party:
+            current_hp = member.currentHp if member.currentHp is not None else member.hpCurrent
+            max_hp = member.maxHp if member.maxHp is not None else member.hpMax
+            if current_hp is not None and max_hp:
+                tracked.append((member, current_hp, max_hp))
+        if not tracked:
+            return "No party members have both current HP and max HP recorded."
+        low = [(member, current_hp, max_hp) for member, current_hp, max_hp in tracked if current_hp <= max(1, max_hp // 2)]
+        if not low:
+            return "No tracked party member is at or below half HP."
+        return "Low on HP: " + "; ".join(f"{member.name} {current_hp}/{max_hp}" for member, current_hp, max_hp in low) + "."
+    language_match = re.search(r"\bspeak\s+([a-z][a-z' -]{1,30})\??", question)
+    if language_match:
+        language = language_match.group(1).strip(" ?.").lower()
+        speakers = [
+            member.name
+            for member in request.party
+            if any(language == known.lower() for known in member.languages)
+        ]
+        if speakers:
+            return f"Yes. {', '.join(speakers)} can speak {language.title()}."
+        if any(member.languages for member in request.party):
+            return f"No recorded party member speaks {language.title()}."
+        return "No party member languages are recorded."
+    if "weakest" in question and ("save" in question or "saving throw" in question):
+        save_names = ["Strength", "Dexterity", "Constitution", "Intelligence", "Wisdom", "Charisma"]
+        counts = {save: 0 for save in save_names}
+        has_data = False
+        for member in request.party:
+            if member.savingThrowProficiencies:
+                has_data = True
+            normalized = {save.lower() for save in member.savingThrowProficiencies}
+            for save in save_names:
+                if save.lower() in normalized:
+                    counts[save] += 1
+        if not has_data:
+            return "No saving throw proficiencies are recorded for the party."
+        weakest_count = min(counts.values())
+        weakest = [save for save, count in counts.items() if count == weakest_count]
+        return f"Weakest recorded saves: {', '.join(weakest)} ({weakest_count} proficient party members)."
+    return None
 
 
 def _format_tool_section(tool_calls: list[dict[str, Any]]) -> str:

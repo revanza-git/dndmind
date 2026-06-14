@@ -10,7 +10,7 @@ Dungeon Masters need to manage rules, campaign continuity, party context, sessio
 
 ## Solution
 
-DNDMind combines Campaign Knowledge RAG, campaign memory, campaign lifecycle controls, guarded response tone, prompt suggestions, structured output, optional structured-card images, context-aware tool calling, scope guarding, and deterministic evals into one command-center interface. The default path uses `MOCK_LLM=true` and `MOCK_EMBEDDINGS=true`, so the project can be reviewed locally without paid API usage or external model calls.
+DNDMind combines a versioned 5e SRD rules corpus, Campaign Knowledge RAG, campaign memory, campaign lifecycle controls, guarded response tone, prompt suggestions, structured output, optional structured-card images, context-aware tool calling, scope guarding, and deterministic evals into one command-center interface. The default path uses `MOCK_LLM=true` and `MOCK_EMBEDDINGS=true`, so the project can be reviewed locally without paid API usage or external model calls.
 
 ## Architecture
 
@@ -31,7 +31,7 @@ flowchart LR
   API --> Web
 ```
 
-The frontend renders the DM command center, Campaign menu, Campaign Knowledge library, prompt suggestion controls, downloadable templates, and local browser profile header for browser-owned sessions. The API owns campaign lifecycle, party management, upload validation, chat persistence, memory writes, demo seed hydration, and worker proxying. The AI worker handles prompt orchestration, guarded campaign tone, scope guarding, upload sanitization, RAG, prompt suggestions, structured output, optional card image generation, context-aware tool execution, and mock, Gemini API-key, or Vertex AI provider calls. PostgreSQL stores campaign entities, archive state, messages, memory, knowledge chunks, party history, and pgvector embeddings.
+The frontend renders the DM command center, SRD Rules panel, Campaign menu, Campaign Knowledge library, prompt suggestion controls, downloadable templates, and local browser profile header for browser-owned sessions. The API owns campaign lifecycle, party management, upload validation, rules proxying, chat persistence, memory writes, demo seed hydration, and worker proxying. The AI worker handles prompt orchestration, guarded campaign tone, scope guarding, SRD ingestion/search, upload sanitization, RAG, prompt suggestions, structured output, optional card image generation, context-aware tool execution, and mock, Gemini API-key, or Vertex AI provider calls. PostgreSQL stores campaign entities, archive state, messages, memory, versioned rules chunks, campaign knowledge chunks, party history, and pgvector embeddings.
 
 ## Key Features
 
@@ -40,8 +40,9 @@ The frontend renders the DM command center, Campaign menu, Campaign Knowledge li
 - AI command center chat
 - Prompt suggestion spark for the selected mode and campaign context
 - Guarded campaign response tone
+- Versioned 2014 SRD 5.1 rules corpus with global cited lookup
 - Campaign Knowledge library with `.txt` and `.md` templates
-- Rules and Homebrew RAG with citations
+- Homebrew RAG with citations, separate from official SRD lookup
 - Campaign memory RAG, including saved encounters
 - Session notes and summarization
 - Tabletop RPG scope guard with helpful redirect actions
@@ -121,6 +122,12 @@ Open:
 | --- | --- |
 | `MOCK_LLM=true` | Enables deterministic local chat responses without paid API calls. |
 | `MOCK_EMBEDDINGS=true` | Enables deterministic local embeddings for demo RAG flows. |
+| `SRD_HOST_DIR` | Host path mounted read-only into the worker for SRD markdown import. Suggested source: `https://github.com/oldmanumby/dnd.srd.5.1`. |
+| `SRD_IMPORT_PATH` | In-container markdown directory used by `POST /api/rules/ingest`, defaulting to `/data/srd/2014-5.1`. |
+| `SRD_RULESET` | Ruleset key for imported rules, defaulting to `dnd5e`. |
+| `SRD_VERSION` | Version key for imported rules, defaulting to `2014-srd-5.1`. |
+| `SRD_TITLE`, `SRD_LICENSE_NAME`, `SRD_LICENSE_URL`, `SRD_SOURCE_URL` | Source metadata stored with rules citations and shown in lookup results. |
+| `ALLOW_SRD_IMPORT_PATH_OVERRIDE=false` | Allows request-level `importPath` overrides for local admin ingestion. Keep disabled unless needed. |
 | `LLM_PROVIDER` | Real AI provider when `MOCK_LLM=false`; supports `gemini` or `vertex`. |
 | `GEMINI_API_KEY` | Gemini API key for `LLM_PROVIDER=gemini`; keep empty for mock or Vertex mode. |
 | `GEMINI_MODEL` | Gemini chat model, defaulting to `gemini-2.5-flash`. |
@@ -157,6 +164,27 @@ To use Vertex AI Gemini through Application Default Credentials, set `MOCK_LLM=f
 
 To make RAG use Gemini embeddings through API-key mode, set `MOCK_EMBEDDINGS=false` and `EMBEDDING_PROVIDER=gemini`. To use Vertex AI embeddings instead, set `MOCK_EMBEDDINGS=false`, `EMBEDDING_PROVIDER=vertex`, `VERTEX_EMBEDDING_MODEL=gemini-embedding-001`, and `VERTEX_EMBEDDING_DIMENSIONS=1536`. Embeddings are requested at 1536 dimensions to match the current `knowledge_chunks.embedding vector(1536)` schema.
 
+## Versioned SRD Rules
+
+Official SRD rules are stored separately from campaign uploads in `rules_sources`, `rules_documents`, and `rules_chunks`. They are global, versioned by `ruleset` and `version`, and cited as SRD rules instead of campaign knowledge. Campaign lore, table notes, and homebrew still use Campaign Knowledge.
+
+Suggested markdown source:
+
+```text
+https://github.com/oldmanumby/dnd.srd.5.1
+```
+
+For local Docker usage, place or clone that markdown corpus under `./data/srd/2014-5.1` or set `SRD_HOST_DIR` to its location, then start the stack and call:
+
+```bash
+curl -X POST http://localhost:8080/api/rules/ingest \
+  -H "Content-Type: application/json" \
+  -H "X-Dndmind-Client-Id: dndmind-demo-client" \
+  -d "{}"
+```
+
+After import, use the Rules panel in the command center or call `POST /api/rules/search` with `query`, optional `ruleset`, optional `version`, and optional `limit`. Search results include title, category, heading, source/version, citation path, license metadata, and source URL.
+
 ## Deployment
 
 The safest GCP path is three Cloud Run services, Cloud SQL PostgreSQL with `pgvector`, Secret Manager, and Artifact Registry. Keep the first public deployment mock-first with `MOCK_LLM=true`, `MOCK_EMBEDDINGS=true`, and `IMAGE_GENERATION_ENABLED=false`; then enable Gemini or Vertex AI after the hosting path is healthy.
@@ -168,7 +196,7 @@ See `docs/deployment.md` for the Cloud Run runbook, Cloud SQL setup, Secret Mana
 1. Open `http://localhost:3000`.
 2. Create, restore, or select a campaign.
 3. Add or review party members.
-4. Add sample rules from `db/seed/srd_sample.md` to Campaign Knowledge.
+4. Import the 2014 SRD 5.1 markdown corpus, then search the Rules panel for `advantage`.
 5. Ask a rules question such as `How does advantage work?`
 6. Review the answer and its citations.
 7. Paste session notes from `db/seed/session_notes.md`.

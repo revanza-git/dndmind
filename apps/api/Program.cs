@@ -189,18 +189,27 @@ app.MapPost("/api/campaigns/{campaignId:guid}/restore", async (Guid campaignId, 
     return await reader.ReadAsync() ? Results.Ok(ReadCampaign(reader)) : Results.NotFound(new { error = "Campaign not found." });
 });
 
-app.MapGet("/api/campaigns/{campaignId:guid}/party", async (Guid campaignId, NpgsqlDataSource db) =>
+app.MapGet("/api/campaigns/{campaignId:guid}/party", async (Guid campaignId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
     if (await LoadCampaign(campaignId, db) is null)
     {
         return Results.NotFound(new { error = "Campaign not found." });
     }
+    await EnsureDemoClientSeed(db, campaignId, clientOwnerId, demoCampaignId, DemoClientOwnerId);
 
     const string sql = """
-        SELECT id, campaign_id, name, class_name, race, level, hp_current, hp_max, temp_hp,
-               armor_class, initiative_modifier, passive_perception, conditions, notes, created_at, updated_at
+        SELECT id, campaign_id, name, player_name, ancestry, class_summary, level, armor_class,
+               hp_max, hp_current, temp_hp, initiative_modifier, passive_perception, passive_insight,
+               passive_investigation, saving_throw_proficiencies, skill_proficiencies, languages,
+               senses, speed, spellcasting, limited_resources, conditions, death_save_successes,
+               death_save_failures, notes, metadata, created_at, updated_at
         FROM party_characters
         WHERE campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
           AND archived_at IS NULL
         ORDER BY created_at ASC
         """;
@@ -208,6 +217,7 @@ app.MapGet("/api/campaigns/{campaignId:guid}/party", async (Guid campaignId, Npg
     var party = new List<PartyCharacterDto>();
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
     await using var reader = await cmd.ExecuteReaderAsync();
     while (await reader.ReadAsync())
     {
@@ -217,8 +227,12 @@ app.MapGet("/api/campaigns/{campaignId:guid}/party", async (Guid campaignId, Npg
     return Results.Ok(party);
 });
 
-app.MapPost("/api/campaigns/{campaignId:guid}/party", async (Guid campaignId, CreatePartyCharacterRequest request, NpgsqlDataSource db) =>
+app.MapPost("/api/campaigns/{campaignId:guid}/party", async (Guid campaignId, CreatePartyCharacterRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
     if (string.IsNullOrWhiteSpace(request.Name))
     {
         return Results.BadRequest(new { error = "Character name is required." });
@@ -227,7 +241,7 @@ app.MapPost("/api/campaigns/{campaignId:guid}/party", async (Guid campaignId, Cr
     {
         return Results.NotFound(new { error = "Campaign not found." });
     }
-    var validationError = ValidatePartyCharacterInput(Math.Max(1, request.Level), request.HpCurrent, request.HpMax, request.TempHp);
+    var validationError = ValidatePartyCharacterInput(Math.Max(1, request.Level), request.CurrentHp, request.MaxHp, request.TempHp, request.DeathSaveSuccesses, request.DeathSaveFailures);
     if (validationError is not null)
     {
         return Results.BadRequest(new { error = validationError });
@@ -235,17 +249,27 @@ app.MapPost("/api/campaigns/{campaignId:guid}/party", async (Guid campaignId, Cr
 
     const string sql = """
         INSERT INTO party_characters
-          (campaign_id, name, class_name, race, level, hp_current, hp_max, temp_hp,
-           armor_class, initiative_modifier, passive_perception, conditions, notes)
+          (campaign_id, client_owner_id, name, player_name, ancestry, class_summary, level, armor_class,
+           hp_max, hp_current, temp_hp, initiative_modifier, passive_perception, passive_insight,
+           passive_investigation, saving_throw_proficiencies, skill_proficiencies, languages, senses,
+           speed, spellcasting, limited_resources, conditions, death_save_successes, death_save_failures,
+           notes, metadata)
         VALUES
-          (@campaignId, @name, @className, @race, @level, @hpCurrent, @hpMax, @tempHp,
-           @armorClass, @initiativeModifier, @passivePerception, @conditions, @notes)
-        RETURNING id, campaign_id, name, class_name, race, level, hp_current, hp_max, temp_hp,
-                  armor_class, initiative_modifier, passive_perception, conditions, notes, created_at, updated_at
+          (@campaignId, @clientOwnerId, @name, @playerName, @ancestry, @classSummary, @level, @armorClass,
+           @maxHp, @currentHp, @tempHp, @initiativeModifier, @passivePerception, @passiveInsight,
+           @passiveInvestigation, @savingThrowProficiencies, @skillProficiencies, @languages, @senses,
+           @speed, @spellcasting, @limitedResources, @conditions, @deathSaveSuccesses, @deathSaveFailures,
+           @notes, @metadata)
+        RETURNING id, campaign_id, name, player_name, ancestry, class_summary, level, armor_class,
+                  hp_max, hp_current, temp_hp, initiative_modifier, passive_perception, passive_insight,
+                  passive_investigation, saving_throw_proficiencies, skill_proficiencies, languages,
+                  senses, speed, spellcasting, limited_resources, conditions, death_save_successes,
+                  death_save_failures, notes, metadata, created_at, updated_at
         """;
 
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
     cmd.Parameters.AddWithValue("name", request.Name.Trim());
     AddPartyCharacterParameters(cmd, request);
 
@@ -253,30 +277,38 @@ app.MapPost("/api/campaigns/{campaignId:guid}/party", async (Guid campaignId, Cr
     await reader.ReadAsync();
     var character = ReadPartyCharacter(reader);
     await reader.DisposeAsync();
-    await InsertPartyEvent(db, character.CampaignId, character.Id, "created", "Character created", null, null, character, null);
-    return Results.Created($"/api/party/{character.Id}", character);
+    await InsertPartyEvent(db, character.CampaignId, clientOwnerId, character.Id, "created", "Character created", null, null, character, null);
+    return Results.Created($"/api/campaigns/{campaignId}/party/{character.Id}", character);
 });
 
-app.MapGet("/api/party/{characterId:guid}", async (Guid characterId, NpgsqlDataSource db) =>
+app.MapGet("/api/campaigns/{campaignId:guid}/party/{characterId:guid}", async (Guid campaignId, Guid characterId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
-    var character = await LoadPartyCharacter(characterId, db);
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    var character = await LoadPartyCharacter(characterId, campaignId, clientOwnerId, db);
     return character is null ? Results.NotFound() : Results.Ok(character);
 });
 
-app.MapPut("/api/party/{characterId:guid}", async (Guid characterId, UpdatePartyCharacterRequest request, NpgsqlDataSource db) =>
+app.MapPut("/api/campaigns/{campaignId:guid}/party/{characterId:guid}", async (Guid campaignId, Guid characterId, UpdatePartyCharacterRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
     if (string.IsNullOrWhiteSpace(request.Name))
     {
         return Results.BadRequest(new { error = "Character name is required." });
     }
 
-    var before = await LoadPartyCharacter(characterId, db);
+    var before = await LoadPartyCharacter(characterId, campaignId, clientOwnerId, db);
     if (before is null)
     {
         return Results.NotFound(new { error = "Character not found." });
     }
 
-    var validationError = ValidatePartyCharacterInput(request.Level, request.HpCurrent, request.HpMax, request.TempHp);
+    var validationError = ValidatePartyCharacterInput(request.Level, request.CurrentHp, request.MaxHp, request.TempHp, request.DeathSaveSuccesses, request.DeathSaveFailures);
     if (validationError is not null)
     {
         return Results.BadRequest(new { error = validationError });
@@ -285,26 +317,46 @@ app.MapPut("/api/party/{characterId:guid}", async (Guid characterId, UpdateParty
     const string sql = """
         UPDATE party_characters
         SET name = @name,
-            class_name = @className,
-            race = @race,
+            player_name = @playerName,
+            ancestry = @ancestry,
+            class_summary = @classSummary,
             level = @level,
-            hp_current = @hpCurrent,
-            hp_max = @hpMax,
-            temp_hp = @tempHp,
             armor_class = @armorClass,
+            hp_max = @maxHp,
+            hp_current = @currentHp,
+            temp_hp = @tempHp,
             initiative_modifier = @initiativeModifier,
             passive_perception = @passivePerception,
+            passive_insight = @passiveInsight,
+            passive_investigation = @passiveInvestigation,
+            saving_throw_proficiencies = @savingThrowProficiencies,
+            skill_proficiencies = @skillProficiencies,
+            languages = @languages,
+            senses = @senses,
+            speed = @speed,
+            spellcasting = @spellcasting,
+            limited_resources = @limitedResources,
             conditions = @conditions,
+            death_save_successes = @deathSaveSuccesses,
+            death_save_failures = @deathSaveFailures,
             notes = @notes,
+            metadata = @metadata,
             updated_at = now()
         WHERE id = @characterId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
           AND archived_at IS NULL
-        RETURNING id, campaign_id, name, class_name, race, level, hp_current, hp_max, temp_hp,
-                  armor_class, initiative_modifier, passive_perception, conditions, notes, created_at, updated_at
+        RETURNING id, campaign_id, name, player_name, ancestry, class_summary, level, armor_class,
+                  hp_max, hp_current, temp_hp, initiative_modifier, passive_perception, passive_insight,
+                  passive_investigation, saving_throw_proficiencies, skill_proficiencies, languages,
+                  senses, speed, spellcasting, limited_resources, conditions, death_save_successes,
+                  death_save_failures, notes, metadata, created_at, updated_at
         """;
 
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("characterId", characterId);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
     cmd.Parameters.AddWithValue("name", request.Name.Trim());
     AddPartyCharacterParameters(cmd, request);
 
@@ -317,13 +369,17 @@ app.MapPut("/api/party/{characterId:guid}", async (Guid characterId, UpdateParty
     var after = ReadPartyCharacter(reader);
     await reader.DisposeAsync();
     var eventType = before.Level != after.Level ? "level_up" : "updated";
-    await InsertPartyEvent(db, after.CampaignId, after.Id, eventType, BuildPartyUpdateTitle(before, after), request.Notes, before, after, null);
+    await InsertPartyEvent(db, after.CampaignId, clientOwnerId, after.Id, eventType, BuildPartyUpdateTitle(before, after), request.Notes, before, after, null);
     return Results.Ok(after);
 });
 
-app.MapDelete("/api/party/{characterId:guid}", async (Guid characterId, NpgsqlDataSource db) =>
+app.MapDelete("/api/campaigns/{campaignId:guid}/party/{characterId:guid}", async (Guid campaignId, Guid characterId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
-    var before = await LoadPartyCharacter(characterId, db);
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    var before = await LoadPartyCharacter(characterId, campaignId, clientOwnerId, db);
     if (before is null)
     {
         return Results.NotFound(new { error = "Character not found." });
@@ -333,31 +389,39 @@ app.MapDelete("/api/party/{characterId:guid}", async (Guid characterId, NpgsqlDa
         UPDATE party_characters
         SET archived_at = now(), updated_at = now()
         WHERE id = @characterId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
           AND archived_at IS NULL
         """;
 
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("characterId", characterId);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
     var updated = await cmd.ExecuteNonQueryAsync();
     if (updated == 0)
     {
         return Results.NotFound(new { error = "Character not found." });
     }
 
-    await InsertPartyEvent(db, before.CampaignId, before.Id, "deleted", "Character archived", null, before, null, null);
+    await InsertPartyEvent(db, before.CampaignId, clientOwnerId, before.Id, "deleted", "Character archived", null, before, null, null);
     return Results.NoContent();
 });
 
-app.MapPatch("/api/party/{characterId:guid}/hp", async (Guid characterId, UpdatePartyHpRequest request, NpgsqlDataSource db) =>
+app.MapPatch("/api/campaigns/{campaignId:guid}/party/{characterId:guid}/hp", async (Guid campaignId, Guid characterId, UpdatePartyHpRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
-    var before = await LoadPartyCharacter(characterId, db);
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    var before = await LoadPartyCharacter(characterId, campaignId, clientOwnerId, db);
     if (before is null)
     {
         return Results.NotFound(new { error = "Character not found." });
     }
 
-    var hpMax = before.HpMax;
-    var validationError = ValidatePartyCharacterInput(before.Level, request.HpCurrent, hpMax, request.TempHp);
+    var hpMax = before.MaxHp;
+    var validationError = ValidatePartyCharacterInput(before.Level, request.CurrentHp, hpMax, request.TempHp, before.DeathSaveSuccesses, before.DeathSaveFailures);
     if (validationError is not null)
     {
         return Results.BadRequest(new { error = validationError });
@@ -365,30 +429,46 @@ app.MapPatch("/api/party/{characterId:guid}/hp", async (Guid characterId, Update
 
     const string sql = """
         UPDATE party_characters
-        SET hp_current = @hpCurrent,
+        SET hp_current = @currentHp,
             temp_hp = @tempHp,
+            conditions = @conditions,
             updated_at = now()
         WHERE id = @characterId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
           AND archived_at IS NULL
-        RETURNING id, campaign_id, name, class_name, race, level, hp_current, hp_max, temp_hp,
-                  armor_class, initiative_modifier, passive_perception, conditions, notes, created_at, updated_at
+        RETURNING id, campaign_id, name, player_name, ancestry, class_summary, level, armor_class,
+                  hp_max, hp_current, temp_hp, initiative_modifier, passive_perception, passive_insight,
+                  passive_investigation, saving_throw_proficiencies, skill_proficiencies, languages,
+                  senses, speed, spellcasting, limited_resources, conditions, death_save_successes,
+                  death_save_failures, notes, metadata, created_at, updated_at
         """;
 
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("characterId", characterId);
-    cmd.Parameters.AddWithValue("hpCurrent", (object?)request.HpCurrent ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    cmd.Parameters.AddWithValue("currentHp", (object?)request.CurrentHp ?? DBNull.Value);
     cmd.Parameters.AddWithValue("tempHp", (object?)request.TempHp ?? DBNull.Value);
+    cmd.Parameters.Add(new NpgsqlParameter("conditions", NpgsqlDbType.Array | NpgsqlDbType.Text)
+    {
+        Value = NormalizeStringArray(request.Conditions ?? before.Conditions)
+    });
     await using var reader = await cmd.ExecuteReaderAsync();
     await reader.ReadAsync();
     var after = ReadPartyCharacter(reader);
     await reader.DisposeAsync();
-    await InsertPartyEvent(db, after.CampaignId, after.Id, "hp_changed", "HP updated", request.Note, before, after, null);
+    await InsertPartyEvent(db, after.CampaignId, clientOwnerId, after.Id, "hp_changed", "HP updated", request.Note, before, after, null);
     return Results.Ok(after);
 });
 
-app.MapPatch("/api/party/{characterId:guid}/level", async (Guid characterId, UpdatePartyLevelRequest request, NpgsqlDataSource db) =>
+app.MapPatch("/api/campaigns/{campaignId:guid}/party/{characterId:guid}/level", async (Guid campaignId, Guid characterId, UpdatePartyLevelRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
-    var before = await LoadPartyCharacter(characterId, db);
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    var before = await LoadPartyCharacter(characterId, campaignId, clientOwnerId, db);
     if (before is null)
     {
         return Results.NotFound(new { error = "Character not found." });
@@ -403,25 +483,36 @@ app.MapPatch("/api/party/{characterId:guid}/level", async (Guid characterId, Upd
         SET level = @level,
             updated_at = now()
         WHERE id = @characterId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
           AND archived_at IS NULL
-        RETURNING id, campaign_id, name, class_name, race, level, hp_current, hp_max, temp_hp,
-                  armor_class, initiative_modifier, passive_perception, conditions, notes, created_at, updated_at
+        RETURNING id, campaign_id, name, player_name, ancestry, class_summary, level, armor_class,
+                  hp_max, hp_current, temp_hp, initiative_modifier, passive_perception, passive_insight,
+                  passive_investigation, saving_throw_proficiencies, skill_proficiencies, languages,
+                  senses, speed, spellcasting, limited_resources, conditions, death_save_successes,
+                  death_save_failures, notes, metadata, created_at, updated_at
         """;
 
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("characterId", characterId);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
     cmd.Parameters.AddWithValue("level", request.Level);
     await using var reader = await cmd.ExecuteReaderAsync();
     await reader.ReadAsync();
     var after = ReadPartyCharacter(reader);
     await reader.DisposeAsync();
-    await InsertPartyEvent(db, after.CampaignId, after.Id, "level_up", $"Level changed to {after.Level}", request.Note, before, after, null);
+    await InsertPartyEvent(db, after.CampaignId, clientOwnerId, after.Id, "level_up", $"Level changed to {after.Level}", request.Note, before, after, null);
     return Results.Ok(after);
 });
 
-app.MapPost("/api/party/{characterId:guid}/events", async (Guid characterId, CreatePartyEventRequest request, NpgsqlDataSource db) =>
+app.MapPost("/api/campaigns/{campaignId:guid}/party/{characterId:guid}/events", async (Guid campaignId, Guid characterId, CreatePartyEventRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
-    var character = await LoadPartyCharacter(characterId, db);
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    var character = await LoadPartyCharacter(characterId, campaignId, clientOwnerId, db);
     if (character is null)
     {
         return Results.NotFound(new { error = "Character not found." });
@@ -430,10 +521,15 @@ app.MapPost("/api/party/{characterId:guid}/events", async (Guid characterId, Cre
     {
         return Results.BadRequest(new { error = "eventType is required." });
     }
+    if (request.SessionId is Guid sessionId && !await SessionBelongsToCampaignClient(sessionId, campaignId, clientOwnerId, db))
+    {
+        return Results.BadRequest(new { error = "sessionId must belong to this campaign and client." });
+    }
 
     var partyEvent = await InsertPartyEvent(
         db,
         character.CampaignId,
+        clientOwnerId,
         character.Id,
         request.EventType.Trim(),
         request.Title?.Trim(),
@@ -441,12 +537,16 @@ app.MapPost("/api/party/{characterId:guid}/events", async (Guid characterId, Cre
         null,
         character,
         request.SessionId);
-    return Results.Created($"/api/party/{characterId}/events/{partyEvent.Id}", partyEvent);
+    return Results.Created($"/api/campaigns/{campaignId}/party/{characterId}/events/{partyEvent.Id}", partyEvent);
 });
 
-app.MapGet("/api/party/{characterId:guid}/events", async (Guid characterId, NpgsqlDataSource db) =>
+app.MapGet("/api/campaigns/{campaignId:guid}/party/{characterId:guid}/events", async (Guid campaignId, Guid characterId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
-    var character = await LoadPartyCharacter(characterId, db);
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    var character = await LoadPartyCharacter(characterId, campaignId, clientOwnerId, db);
     if (character is null)
     {
         return Results.NotFound(new { error = "Character not found." });
@@ -456,14 +556,25 @@ app.MapGet("/api/party/{characterId:guid}/events", async (Guid characterId, Npgs
         SELECT id, campaign_id, character_id, event_type, title, description, before_state, after_state, session_id, created_at
         FROM party_character_events
         WHERE character_id = @characterId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
         ORDER BY created_at DESC
         LIMIT 50
-        """, db, command => command.Parameters.AddWithValue("characterId", characterId));
+        """, db, command =>
+        {
+            command.Parameters.AddWithValue("characterId", characterId);
+            command.Parameters.AddWithValue("campaignId", campaignId);
+            command.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+        });
     return Results.Ok(events);
 });
 
-app.MapGet("/api/campaigns/{campaignId:guid}/party/events", async (Guid campaignId, NpgsqlDataSource db) =>
+app.MapGet("/api/campaigns/{campaignId:guid}/party/events", async (Guid campaignId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
     if (await LoadCampaign(campaignId, db) is null)
     {
         return Results.NotFound(new { error = "Campaign not found." });
@@ -473,9 +584,14 @@ app.MapGet("/api/campaigns/{campaignId:guid}/party/events", async (Guid campaign
         SELECT id, campaign_id, character_id, event_type, title, description, before_state, after_state, session_id, created_at
         FROM party_character_events
         WHERE campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
         ORDER BY created_at DESC
         LIMIT 50
-        """, db, command => command.Parameters.AddWithValue("campaignId", campaignId));
+        """, db, command =>
+        {
+            command.Parameters.AddWithValue("campaignId", campaignId);
+            command.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+        });
     return Results.Ok(events);
 });
 
@@ -982,7 +1098,7 @@ app.MapPost("/api/campaigns/{campaignId:guid}/memory-events", async (Guid campai
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("campaignId", campaignId);
     cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
-    cmd.Parameters.AddWithValue("sessionId", (object?)request.SessionId ?? DBNull.Value);
+    cmd.Parameters.Add(new NpgsqlParameter("sessionId", NpgsqlDbType.Uuid) { Value = (object?)request.SessionId ?? DBNull.Value });
     cmd.Parameters.AddWithValue("eventType", eventType);
     cmd.Parameters.AddWithValue("title", request.Title.Trim());
     cmd.Parameters.AddWithValue("description", (object?)request.Description?.Trim() ?? DBNull.Value);
@@ -1056,7 +1172,7 @@ app.MapPost("/api/campaigns/{campaignId:guid}/hooks", async (Guid campaignId, Sa
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("campaignId", campaignId);
     cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
-    cmd.Parameters.AddWithValue("sessionId", (object?)request.SessionId ?? DBNull.Value);
+    cmd.Parameters.Add(new NpgsqlParameter("sessionId", NpgsqlDbType.Uuid) { Value = (object?)request.SessionId ?? DBNull.Value });
     cmd.Parameters.AddWithValue("title", request.Title.Trim());
     cmd.Parameters.AddWithValue("description", (object?)request.Description?.Trim() ?? DBNull.Value);
     cmd.Parameters.AddWithValue("status", status);
@@ -1492,6 +1608,211 @@ app.MapDelete("/api/campaigns/{campaignId:guid}/encounters/{encounterId:guid}", 
     return Results.NoContent();
 });
 
+app.MapGet("/api/campaigns/{campaignId:guid}/combat/active", async (Guid campaignId, Guid? sessionId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+
+    if (await LoadCampaign(campaignId, db) is null)
+    {
+        return Results.NotFound(new { error = "Campaign not found." });
+    }
+
+    if (sessionId is Guid requestedSessionId)
+    {
+        var session = await LoadSession(requestedSessionId, clientOwnerId, db);
+        if (session is null || session.CampaignId != campaignId)
+        {
+            return Results.BadRequest(new { error = "Session must belong to this campaign and browser profile." });
+        }
+    }
+
+    var combat = await LoadActiveCombat(campaignId, sessionId, clientOwnerId, db);
+    return combat is null ? Results.NoContent() : Results.Ok(combat);
+});
+
+app.MapPost("/api/campaigns/{campaignId:guid}/combat", async (Guid campaignId, StartCombatRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+
+    if (await LoadCampaign(campaignId, db) is null)
+    {
+        return Results.NotFound(new { error = "Campaign not found." });
+    }
+
+    if (request.SessionId is Guid sessionId)
+    {
+        var session = await LoadSession(sessionId, clientOwnerId, db);
+        if (session is null || session.CampaignId != campaignId)
+        {
+            return Results.BadRequest(new { error = "Session must belong to this campaign and browser profile." });
+        }
+    }
+
+    var existing = await LoadActiveCombat(campaignId, request.SessionId, clientOwnerId, db);
+    if (existing is not null)
+    {
+        return Results.Ok(existing);
+    }
+
+    const string sql = """
+        INSERT INTO combats (campaign_id, client_owner_id, session_id, name, metadata)
+        VALUES (@campaignId, @clientOwnerId, @sessionId, @name, @metadata)
+        RETURNING id
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    cmd.Parameters.AddWithValue("sessionId", (object?)request.SessionId ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("name", string.IsNullOrWhiteSpace(request.Name) ? "Active Combat" : request.Name.Trim());
+    cmd.Parameters.Add(new NpgsqlParameter("metadata", NpgsqlDbType.Jsonb)
+    {
+        Value = JsonSerializer.Serialize(new { clientOwnerId, source = "combat_command_center" })
+    });
+    var combatId = (Guid)(await cmd.ExecuteScalarAsync())!;
+    return Results.Created($"/api/combats/{combatId}", await LoadCombat(combatId, clientOwnerId, db));
+});
+
+app.MapPost("/api/combats/{combatId:guid}/combatants", async (Guid combatId, SaveCombatantRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+
+    var combat = await LoadCombat(combatId, clientOwnerId, db);
+    if (combat is null || combat.EndedAt is not null)
+    {
+        return Results.NotFound(new { error = "Active combat not found." });
+    }
+
+    var validationError = ValidateCombatantInput(request);
+    if (validationError is not null)
+    {
+        return Results.BadRequest(new { error = validationError });
+    }
+    if (!await CombatantSourceBelongsToScope(request, combat.CampaignId, clientOwnerId, db))
+    {
+        return Results.BadRequest(new { error = "Party member source must belong to this campaign and browser profile." });
+    }
+
+    const string sql = """
+        INSERT INTO combatants
+          (combat_id, combatant_type, name, initiative, turn_order, hp_current, hp_max, temp_hp,
+           armor_class, conditions, concentrating, notes, source_type, source_id, source_metadata)
+        VALUES
+          (@combatId, @combatantType, @name, @initiative,
+           (SELECT COALESCE(max(turn_order), -1) + 1 FROM combatants WHERE combat_id = @combatId),
+           @hpCurrent, @hpMax, @tempHp, @armorClass, @conditions, @concentrating, @notes, @sourceType, @sourceId, @sourceMetadata)
+        RETURNING id
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("combatId", combatId);
+    AddCombatantParameters(cmd, request);
+    await cmd.ExecuteScalarAsync();
+    return Results.Created($"/api/combats/{combatId}/combatants", await LoadCombat(combatId, clientOwnerId, db));
+});
+
+app.MapPut("/api/combatants/{combatantId:guid}", async (Guid combatantId, SaveCombatantRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+
+    var combat = await LoadCombatByCombatant(combatantId, clientOwnerId, db);
+    if (combat is null || combat.EndedAt is not null)
+    {
+        return Results.NotFound(new { error = "Active combatant not found." });
+    }
+
+    var validationError = ValidateCombatantInput(request);
+    if (validationError is not null)
+    {
+        return Results.BadRequest(new { error = validationError });
+    }
+    if (!await CombatantSourceBelongsToScope(request, combat.CampaignId, clientOwnerId, db))
+    {
+        return Results.BadRequest(new { error = "Party member source must belong to this campaign and browser profile." });
+    }
+
+    const string sql = """
+        UPDATE combatants
+        SET combatant_type = @combatantType,
+            name = @name,
+            initiative = @initiative,
+            hp_current = @hpCurrent,
+            hp_max = @hpMax,
+            temp_hp = @tempHp,
+            armor_class = @armorClass,
+            conditions = @conditions,
+            concentrating = @concentrating,
+            notes = @notes,
+            source_type = @sourceType,
+            source_id = @sourceId,
+            source_metadata = @sourceMetadata,
+            updated_at = now()
+        WHERE id = @combatantId
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("combatantId", combatantId);
+    AddCombatantParameters(cmd, request);
+    await cmd.ExecuteNonQueryAsync();
+    return Results.Ok(await LoadCombat(combat.Id, clientOwnerId, db));
+});
+
+app.MapPost("/api/combats/{combatId:guid}/next-turn", async (Guid combatId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+
+    var combat = await AdvanceCombatTurn(combatId, clientOwnerId, db, 1);
+    return combat is null ? Results.NotFound(new { error = "Active combat not found." }) : Results.Ok(combat);
+});
+
+app.MapPost("/api/combats/{combatId:guid}/previous-turn", async (Guid combatId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+
+    var combat = await AdvanceCombatTurn(combatId, clientOwnerId, db, -1);
+    return combat is null ? Results.NotFound(new { error = "Active combat not found." }) : Results.Ok(combat);
+});
+
+app.MapPost("/api/combats/{combatId:guid}/end", async (Guid combatId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+
+    const string sql = """
+        UPDATE combats
+        SET ended_at = now(), updated_at = now()
+        WHERE id = @combatId
+          AND client_owner_id = @clientOwnerId
+          AND ended_at IS NULL
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("combatId", combatId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    var updated = await cmd.ExecuteNonQueryAsync();
+    return updated == 0 ? Results.NotFound(new { error = "Active combat not found." }) : Results.Ok(await LoadCombat(combatId, clientOwnerId, db));
+});
+
 app.MapPost("/api/campaigns/{campaignId:guid}/documents/upload", async (Guid campaignId, UploadDocumentRequest request, NpgsqlDataSource db) =>
 {
     if (!TryPrepareUploadDocument(request, out var upload, out var validationError))
@@ -1671,8 +1992,9 @@ app.MapPost("/api/chat", async (ChatRequest request, NpgsqlDataSource db, IHttpC
     }
 
     IReadOnlyList<PartyCharacterDto> party = request.Context.UsePartyInfo
-        ? await LoadParty(request.CampaignId, db)
+        ? await LoadParty(request.CampaignId, clientOwnerId, db)
         : Array.Empty<PartyCharacterDto>();
+    var activeCombat = await LoadActiveCombat(request.CampaignId, request.SessionId, clientOwnerId, db);
     var conversationId = request.ConversationId ?? await CreateConversation(request.CampaignId, request.Message, db);
     await StoreMessage(conversationId, "user", request.Mode, request.Message, new { request.Context }, db);
 
@@ -1685,7 +2007,8 @@ app.MapPost("/api/chat", async (ChatRequest request, NpgsqlDataSource db, IHttpC
         request.Context,
         campaign,
         party,
-        session);
+        session,
+        activeCombat);
 
     var requestAborted = httpContext.RequestAborted;
     var client = httpClientFactory.CreateClient("ai-worker");
@@ -1728,6 +2051,45 @@ app.MapPost("/api/chat", async (ChatRequest request, NpgsqlDataSource db, IHttpC
     await StoreToolCalls(conversationId, response.ToolCalls, db);
 
     return Results.Ok(response);
+});
+
+app.MapPost("/api/rules/search", async (RulesSearchRequest request, IHttpClientFactory httpClientFactory) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Query))
+    {
+        return Results.BadRequest(new { error = "query is required." });
+    }
+
+    var client = httpClientFactory.CreateClient("ai-worker");
+    var workerResponse = await client.PostAsJsonAsync("/rules/search", request);
+    if (!workerResponse.IsSuccessStatusCode)
+    {
+        var error = await workerResponse.Content.ReadAsStringAsync();
+        var statusCode = workerResponse.StatusCode == System.Net.HttpStatusCode.BadRequest ? 400 : 502;
+        return Results.Problem(FriendlyWorkerError("Rules search failed", error), statusCode: statusCode);
+    }
+
+    var response = await workerResponse.Content.ReadFromJsonAsync<RulesSearchResponse>();
+    return response is null
+        ? Results.Problem("DNDMind could not search the rules corpus just now. Please try again in a moment.", statusCode: 502)
+        : Results.Ok(response);
+});
+
+app.MapPost("/api/rules/ingest", async (RulesIngestRequest request, IHttpClientFactory httpClientFactory) =>
+{
+    var client = httpClientFactory.CreateClient("ai-worker");
+    var workerResponse = await client.PostAsJsonAsync("/rules/ingest", request);
+    if (!workerResponse.IsSuccessStatusCode)
+    {
+        var error = await workerResponse.Content.ReadAsStringAsync();
+        var statusCode = workerResponse.StatusCode == System.Net.HttpStatusCode.BadRequest ? 400 : 502;
+        return Results.Problem(FriendlyWorkerError("Rules ingestion failed", error), statusCode: statusCode);
+    }
+
+    var response = await workerResponse.Content.ReadFromJsonAsync<RulesIngestResponse>();
+    return response is null
+        ? Results.Problem("DNDMind could not ingest the SRD rules corpus just now. Please try again in a moment.", statusCode: 502)
+        : Results.Ok(response);
 });
 
 app.MapPost("/api/campaigns/{campaignId:guid}/recap", async (Guid campaignId, CampaignRecapRequest request, NpgsqlDataSource db, IHttpClientFactory httpClientFactory, ICurrentClientService currentClient) =>
@@ -1820,7 +2182,7 @@ app.MapPost("/api/prompt-suggestions", async (PromptSuggestionRequest request, N
         }
     }
 
-    var party = await LoadParty(request.CampaignId, db);
+    var party = await LoadParty(request.CampaignId, clientOwnerId, db);
     var memory = await LoadCampaignMemory(request.CampaignId, clientOwnerId, db);
     var workerRequest = new AiWorkerPromptSuggestionRequest(
         request.CampaignId,
@@ -1988,20 +2350,58 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         ALTER TABLE sessions
         ADD COLUMN IF NOT EXISTS visibility text NOT NULL DEFAULT 'private';
 
-        ALTER TABLE party_characters
-        ALTER COLUMN class_name DROP NOT NULL,
-        ALTER COLUMN race DROP NOT NULL,
-        ALTER COLUMN hp_current DROP NOT NULL,
-        ALTER COLUMN hp_max DROP NOT NULL,
-        ALTER COLUMN armor_class DROP NOT NULL;
+        DO $$
+        BEGIN
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'party_characters' AND column_name = 'class_name') THEN
+            ALTER TABLE party_characters ALTER COLUMN class_name DROP NOT NULL;
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'party_characters' AND column_name = 'race') THEN
+            ALTER TABLE party_characters ALTER COLUMN race DROP NOT NULL;
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'party_characters' AND column_name = 'hp_current') THEN
+            ALTER TABLE party_characters ALTER COLUMN hp_current DROP NOT NULL;
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'party_characters' AND column_name = 'hp_max') THEN
+            ALTER TABLE party_characters ALTER COLUMN hp_max DROP NOT NULL;
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'party_characters' AND column_name = 'armor_class') THEN
+            ALTER TABLE party_characters ALTER COLUMN armor_class DROP NOT NULL;
+          END IF;
+        END $$;
 
         ALTER TABLE party_characters
+        ADD COLUMN IF NOT EXISTS client_owner_id text,
+        ADD COLUMN IF NOT EXISTS player_name text NULL,
+        ADD COLUMN IF NOT EXISTS ancestry text NULL,
+        ADD COLUMN IF NOT EXISTS class_summary text NULL,
         ADD COLUMN IF NOT EXISTS temp_hp int NULL,
         ADD COLUMN IF NOT EXISTS initiative_modifier int NULL,
         ADD COLUMN IF NOT EXISTS passive_perception int NULL,
+        ADD COLUMN IF NOT EXISTS passive_insight int NULL,
+        ADD COLUMN IF NOT EXISTS passive_investigation int NULL,
+        ADD COLUMN IF NOT EXISTS saving_throw_proficiencies text[] NULL,
+        ADD COLUMN IF NOT EXISTS skill_proficiencies text[] NULL,
+        ADD COLUMN IF NOT EXISTS languages text[] NULL,
+        ADD COLUMN IF NOT EXISTS senses text[] NULL,
+        ADD COLUMN IF NOT EXISTS speed text NULL,
+        ADD COLUMN IF NOT EXISTS spellcasting text NULL,
+        ADD COLUMN IF NOT EXISTS limited_resources jsonb NOT NULL DEFAULT '{}'::jsonb,
         ADD COLUMN IF NOT EXISTS conditions text[] NULL,
+        ADD COLUMN IF NOT EXISTS death_save_successes int NULL,
+        ADD COLUMN IF NOT EXISTS death_save_failures int NULL,
+        ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
         ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now(),
         ADD COLUMN IF NOT EXISTS archived_at timestamptz NULL;
+
+        DO $$
+        BEGIN
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'party_characters' AND column_name = 'class_name') THEN
+            EXECUTE 'UPDATE party_characters SET class_summary = COALESCE(class_summary, class_name) WHERE class_summary IS NULL';
+          END IF;
+          IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'party_characters' AND column_name = 'race') THEN
+            EXECUTE 'UPDATE party_characters SET ancestry = COALESCE(ancestry, race) WHERE ancestry IS NULL';
+          END IF;
+        END $$;
 
         UPDATE sessions
         SET client_owner_id = 'dndmind-demo-client'
@@ -2066,6 +2466,41 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           CONSTRAINT encounters_campaign_client_owner_title_key UNIQUE (campaign_id, client_owner_id, title)
         );
 
+        CREATE TABLE IF NOT EXISTS combats (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          campaign_id uuid NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+          client_owner_id text NOT NULL DEFAULT 'dndmind-demo-client',
+          session_id uuid NULL REFERENCES sessions(id) ON DELETE SET NULL,
+          name text NOT NULL DEFAULT 'Active Combat',
+          round_number int NOT NULL DEFAULT 1,
+          current_turn_index int NOT NULL DEFAULT 0,
+          metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+          started_at timestamptz NOT NULL DEFAULT now(),
+          ended_at timestamptz NULL,
+          updated_at timestamptz NOT NULL DEFAULT now()
+        );
+
+        CREATE TABLE IF NOT EXISTS combatants (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          combat_id uuid NOT NULL REFERENCES combats(id) ON DELETE CASCADE,
+          combatant_type text NOT NULL DEFAULT 'monster',
+          name text NOT NULL,
+          initiative int NULL,
+          turn_order int NOT NULL DEFAULT 0,
+          hp_current int NULL,
+          hp_max int NULL,
+          temp_hp int NULL,
+          armor_class int NULL,
+          conditions jsonb NOT NULL DEFAULT '[]'::jsonb,
+          concentrating boolean NOT NULL DEFAULT false,
+          notes text NULL,
+          source_type text NULL,
+          source_id uuid NULL,
+          source_metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now()
+        );
+
         CREATE TABLE IF NOT EXISTS memory_events (
           id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
           campaign_id uuid NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -2098,6 +2533,7 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         CREATE TABLE IF NOT EXISTS party_character_events (
           id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
           campaign_id uuid NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+          client_owner_id text NOT NULL DEFAULT 'dndmind-demo-client',
           character_id uuid NOT NULL REFERENCES party_characters(id) ON DELETE CASCADE,
           event_type text NOT NULL,
           title text NULL,
@@ -2113,18 +2549,43 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         ALTER TABLE locations ADD COLUMN IF NOT EXISTS client_owner_id text;
         ALTER TABLE encounters ADD COLUMN IF NOT EXISTS client_owner_id text;
         ALTER TABLE memory_events ADD COLUMN IF NOT EXISTS client_owner_id text;
+        ALTER TABLE combats ADD COLUMN IF NOT EXISTS client_owner_id text;
+        ALTER TABLE party_character_events ADD COLUMN IF NOT EXISTS client_owner_id text;
+        ALTER TABLE combats ADD COLUMN IF NOT EXISTS session_id uuid NULL REFERENCES sessions(id) ON DELETE SET NULL;
+        ALTER TABLE combats ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT 'Active Combat';
+        ALTER TABLE combats ADD COLUMN IF NOT EXISTS round_number int NOT NULL DEFAULT 1;
+        ALTER TABLE combats ADD COLUMN IF NOT EXISTS current_turn_index int NOT NULL DEFAULT 0;
+        ALTER TABLE combats ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb;
+        ALTER TABLE combats ADD COLUMN IF NOT EXISTS ended_at timestamptz NULL;
+        ALTER TABLE combats ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS combatant_type text NOT NULL DEFAULT 'monster';
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS initiative int NULL;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS turn_order int NOT NULL DEFAULT 0;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS temp_hp int NULL;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS conditions jsonb NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS concentrating boolean NOT NULL DEFAULT false;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS source_type text NULL;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS source_id uuid NULL;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS source_metadata jsonb NOT NULL DEFAULT '{}'::jsonb;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 
         UPDATE npcs SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE quests SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE locations SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE encounters SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE memory_events SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
+        UPDATE combats SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
+        UPDATE party_characters SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
+        UPDATE party_character_events SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
 
         ALTER TABLE npcs ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
         ALTER TABLE quests ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
         ALTER TABLE locations ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
         ALTER TABLE encounters ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
         ALTER TABLE memory_events ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
+        ALTER TABLE combats ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
+        ALTER TABLE party_characters ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
+        ALTER TABLE party_character_events ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
 
         ALTER TABLE npcs DROP CONSTRAINT IF EXISTS npcs_campaign_id_name_key;
         ALTER TABLE quests DROP CONSTRAINT IF EXISTS quests_campaign_id_title_key;
@@ -2165,6 +2626,62 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           WITH (lists = 32)
           WHERE embedding IS NOT NULL;
 
+        CREATE TABLE IF NOT EXISTS rules_sources (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          ruleset text NOT NULL,
+          version text NOT NULL,
+          title text NOT NULL,
+          license_name text NULL,
+          license_url text NULL,
+          source_url text NULL,
+          created_at timestamptz NOT NULL DEFAULT now()
+        );
+
+        CREATE TABLE IF NOT EXISTS rules_documents (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          source_id uuid NOT NULL REFERENCES rules_sources(id) ON DELETE CASCADE,
+          path text NOT NULL,
+          title text NOT NULL,
+          category text NULL,
+          ordinal int NOT NULL DEFAULT 0,
+          content_hash text NOT NULL,
+          created_at timestamptz NOT NULL DEFAULT now()
+        );
+
+        CREATE TABLE IF NOT EXISTS rules_chunks (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          document_id uuid NOT NULL REFERENCES rules_documents(id) ON DELETE CASCADE,
+          chunk_index int NOT NULL,
+          heading text NULL,
+          content text NOT NULL,
+          char_count int NULL,
+          embedding vector(1536) NULL,
+          metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+          created_at timestamptz NOT NULL DEFAULT now()
+        );
+
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rules_sources_ruleset_version_key') THEN
+            ALTER TABLE rules_sources ADD CONSTRAINT rules_sources_ruleset_version_key UNIQUE (ruleset, version);
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rules_documents_source_path_key') THEN
+            ALTER TABLE rules_documents ADD CONSTRAINT rules_documents_source_path_key UNIQUE (source_id, path);
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rules_chunks_document_chunk_key') THEN
+            ALTER TABLE rules_chunks ADD CONSTRAINT rules_chunks_document_chunk_key UNIQUE (document_id, chunk_index);
+          END IF;
+        END $$;
+
+        CREATE INDEX IF NOT EXISTS idx_rules_sources_ruleset_version ON rules_sources(ruleset, version);
+        CREATE INDEX IF NOT EXISTS idx_rules_documents_source_id ON rules_documents(source_id);
+        CREATE INDEX IF NOT EXISTS idx_rules_documents_category ON rules_documents(category);
+        CREATE INDEX IF NOT EXISTS idx_rules_chunks_document_id ON rules_chunks(document_id);
+        CREATE INDEX IF NOT EXISTS idx_rules_chunks_embedding_cosine
+          ON rules_chunks USING ivfflat (embedding vector_cosine_ops)
+          WITH (lists = 32)
+          WHERE embedding IS NOT NULL;
+
         CREATE INDEX IF NOT EXISTS idx_campaigns_archived_at ON campaigns(archived_at);
         CREATE INDEX IF NOT EXISTS idx_npcs_campaign_id ON npcs(campaign_id);
         CREATE INDEX IF NOT EXISTS idx_quests_campaign_id ON quests(campaign_id);
@@ -2173,13 +2690,21 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         CREATE INDEX IF NOT EXISTS idx_memory_events_campaign_id ON memory_events(campaign_id);
         CREATE INDEX IF NOT EXISTS idx_hooks_campaign_id ON hooks(campaign_id);
         CREATE INDEX IF NOT EXISTS idx_party_characters_campaign_id ON party_characters(campaign_id);
+        CREATE INDEX IF NOT EXISTS idx_party_characters_campaign_client_owner ON party_characters(campaign_id, client_owner_id, archived_at);
         CREATE INDEX IF NOT EXISTS idx_party_character_events_campaign_id ON party_character_events(campaign_id);
+        CREATE INDEX IF NOT EXISTS idx_party_character_events_campaign_client_owner ON party_character_events(campaign_id, client_owner_id);
         CREATE INDEX IF NOT EXISTS idx_party_character_events_character_id ON party_character_events(character_id);
         CREATE INDEX IF NOT EXISTS idx_sessions_campaign_client_owner ON sessions(campaign_id, client_owner_id);
         CREATE INDEX IF NOT EXISTS idx_npcs_campaign_client_owner ON npcs(campaign_id, client_owner_id);
         CREATE INDEX IF NOT EXISTS idx_quests_campaign_client_owner ON quests(campaign_id, client_owner_id);
         CREATE INDEX IF NOT EXISTS idx_locations_campaign_client_owner ON locations(campaign_id, client_owner_id);
         CREATE INDEX IF NOT EXISTS idx_encounters_campaign_client_owner ON encounters(campaign_id, client_owner_id);
+        CREATE INDEX IF NOT EXISTS idx_combats_campaign_client_owner ON combats(campaign_id, client_owner_id, session_id, ended_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_combats_one_active_per_scope
+          ON combats (campaign_id, client_owner_id, COALESCE(session_id, '00000000-0000-0000-0000-000000000000'::uuid))
+          WHERE ended_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_combatants_combat_id ON combatants(combat_id);
+        CREATE INDEX IF NOT EXISTS idx_combatants_turn_order ON combatants(combat_id, initiative DESC NULLS LAST, turn_order ASC, created_at ASC);
         CREATE INDEX IF NOT EXISTS idx_memory_events_campaign_client_owner ON memory_events(campaign_id, client_owner_id);
         CREATE INDEX IF NOT EXISTS idx_hooks_campaign_client_owner ON hooks(campaign_id, client_owner_id, status);
 
@@ -2199,6 +2724,12 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           END IF;
           IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'locations_updated_at') THEN
             CREATE TRIGGER locations_updated_at BEFORE UPDATE ON locations FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'combats_updated_at') THEN
+            CREATE TRIGGER combats_updated_at BEFORE UPDATE ON combats FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'combatants_updated_at') THEN
+            CREATE TRIGGER combatants_updated_at BEFORE UPDATE ON combatants FOR EACH ROW EXECUTE FUNCTION set_updated_at();
           END IF;
           IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'hooks_updated_at') THEN
             CREATE TRIGGER hooks_updated_at BEFORE UPDATE ON hooks FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -2261,17 +2792,28 @@ static async Task EnsureDemoSeedData(NpgsqlDataSource db, Guid demoCampaignId, s
         WHERE id = @campaignId
           AND current_session_id IS NULL;
 
-        INSERT INTO party_characters (campaign_id, name, class_name, race, level, hp_current, hp_max, armor_class, notes)
-        SELECT @campaignId, 'Mira Thorn', 'Ranger', 'Human', 4, 31, 34, 15, 'Tracks ash-marked creatures. Swore to find Captain Vey.'
-        WHERE NOT EXISTS (SELECT 1 FROM party_characters WHERE campaign_id = @campaignId AND name = 'Mira Thorn');
-
-        INSERT INTO party_characters (campaign_id, name, class_name, race, level, hp_current, hp_max, armor_class, notes)
-        SELECT @campaignId, 'Orren Vale', 'Cleric', 'Dwarf', 4, 35, 35, 18, 'Keeper of the Dawn Bell. The Dawn Shard reacts near old ruins.'
-        WHERE NOT EXISTS (SELECT 1 FROM party_characters WHERE campaign_id = @campaignId AND name = 'Orren Vale');
-
-        INSERT INTO party_characters (campaign_id, name, class_name, race, level, hp_current, hp_max, armor_class, notes)
-        SELECT @campaignId, 'Nyx', 'Rogue', 'Tiefling', 4, 24, 28, 14, 'Knows Eldermire smuggling routes and owes a debt to the Silver Lantern Inn.'
-        WHERE NOT EXISTS (SELECT 1 FROM party_characters WHERE campaign_id = @campaignId AND name = 'Nyx');
+        INSERT INTO party_characters (
+          campaign_id, client_owner_id, name, ancestry, class_summary, level, hp_current, hp_max,
+          armor_class, passive_perception, passive_insight, passive_investigation,
+          saving_throw_proficiencies, skill_proficiencies, languages, senses, speed, spellcasting,
+          limited_resources, notes
+        )
+        SELECT @campaignId, @clientOwnerId, seed.name, seed.ancestry, seed.class_summary, seed.level, seed.hp_current, seed.hp_max,
+               seed.armor_class, seed.passive_perception, seed.passive_insight, seed.passive_investigation,
+               seed.saving_throw_proficiencies, seed.skill_proficiencies, seed.languages, seed.senses, seed.speed, seed.spellcasting,
+               seed.limited_resources, seed.notes
+        FROM (
+          VALUES
+            ('Mira Thorn', 'Human', 'Ranger 4', 4, 31, 34, 15, 15, 12, 11, ARRAY['Strength', 'Dexterity'], ARRAY['Perception', 'Survival', 'Stealth'], ARRAY['Common', 'Elvish'], ARRAY['normal vision'], '30 ft.', NULL, '{}'::jsonb, 'Tracks ash-marked creatures. Swore to find Captain Vey.'),
+            ('Orren Vale', 'Dwarf', 'Cleric 4', 4, 35, 35, 18, 14, 14, 10, ARRAY['Wisdom', 'Charisma'], ARRAY['Insight', 'Medicine', 'Religion'], ARRAY['Common', 'Dwarvish'], ARRAY['darkvision 60 ft.'], '25 ft.', 'Prepared divine caster; healing and radiant support.', '{"channelDivinity":2}'::jsonb, 'Keeper of the Dawn Bell. The Dawn Shard reacts near old ruins.'),
+            ('Nyx', 'Tiefling', 'Rogue 4', 4, 24, 28, 14, 16, 11, 15, ARRAY['Dexterity', 'Intelligence'], ARRAY['Acrobatics', 'Investigation', 'Perception', 'Sleight of Hand', 'Stealth'], ARRAY['Common', 'Infernal'], ARRAY['darkvision 60 ft.'], '30 ft.', NULL, '{}'::jsonb, 'Knows Eldermire smuggling routes and owes a debt to the Silver Lantern Inn.')
+        ) AS seed(name, ancestry, class_summary, level, hp_current, hp_max, armor_class, passive_perception, passive_insight, passive_investigation, saving_throw_proficiencies, skill_proficiencies, languages, senses, speed, spellcasting, limited_resources, notes)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM party_characters
+          WHERE campaign_id = @campaignId
+            AND client_owner_id = @clientOwnerId
+            AND name = seed.name
+        );
 
         INSERT INTO npcs (id, campaign_id, client_owner_id, name, role, description, disposition, last_seen_session_id, metadata)
         VALUES
@@ -2383,6 +2925,36 @@ static async Task EnsureDemoClientSeed(NpgsqlDataSource db, Guid campaignId, str
           WHERE campaign_id = @campaignId
             AND client_owner_id = @clientOwnerId
           ORDER BY id
+          LIMIT 1
+        )
+        INSERT INTO party_characters (
+          campaign_id, client_owner_id, name, player_name, ancestry, class_summary, level, hp_current, hp_max,
+          temp_hp, armor_class, initiative_modifier, passive_perception, passive_insight, passive_investigation,
+          saving_throw_proficiencies, skill_proficiencies, languages, senses, speed, spellcasting, limited_resources,
+          conditions, death_save_successes, death_save_failures, notes, metadata
+        )
+        SELECT campaign_id, @clientOwnerId, name, player_name, ancestry, class_summary, level, hp_current, hp_max,
+               temp_hp, armor_class, initiative_modifier, passive_perception, passive_insight, passive_investigation,
+               saving_throw_proficiencies, skill_proficiencies, languages, senses, speed, spellcasting, limited_resources,
+               conditions, death_save_successes, death_save_failures, notes, metadata || jsonb_build_object('clientOwnerId', @clientOwnerId)
+        FROM party_characters seed
+        WHERE campaign_id = @campaignId
+          AND client_owner_id = @demoClientOwnerId
+          AND archived_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM party_characters existing
+            WHERE existing.campaign_id = seed.campaign_id
+              AND existing.client_owner_id = @clientOwnerId
+              AND existing.name = seed.name
+              AND existing.archived_at IS NULL
+          );
+
+        WITH target_session AS (
+          SELECT id
+          FROM sessions
+          WHERE campaign_id = @campaignId
+            AND client_owner_id = @clientOwnerId
+          ORDER BY session_number ASC, created_at ASC
           LIMIT 1
         )
         INSERT INTO npcs (campaign_id, client_owner_id, name, role, description, disposition, last_seen_session_id, metadata)
@@ -2521,17 +3093,30 @@ static PartyCharacterDto ReadPartyCharacter(NpgsqlDataReader reader) => new(
     reader.GetString(2),
     reader.IsDBNull(3) ? null : reader.GetString(3),
     reader.IsDBNull(4) ? null : reader.GetString(4),
-    reader.GetInt32(5),
-    reader.IsDBNull(6) ? null : reader.GetInt32(6),
+    reader.IsDBNull(5) ? null : reader.GetString(5),
+    reader.GetInt32(6),
     reader.IsDBNull(7) ? null : reader.GetInt32(7),
     reader.IsDBNull(8) ? null : reader.GetInt32(8),
     reader.IsDBNull(9) ? null : reader.GetInt32(9),
     reader.IsDBNull(10) ? null : reader.GetInt32(10),
     reader.IsDBNull(11) ? null : reader.GetInt32(11),
-    reader.IsDBNull(12) ? [] : reader.GetFieldValue<string[]>(12),
-    reader.IsDBNull(13) ? null : reader.GetString(13),
-    reader.GetDateTime(14),
-    reader.GetDateTime(15));
+    reader.IsDBNull(12) ? null : reader.GetInt32(12),
+    reader.IsDBNull(13) ? null : reader.GetInt32(13),
+    reader.IsDBNull(14) ? null : reader.GetInt32(14),
+    reader.IsDBNull(15) ? [] : reader.GetFieldValue<string[]>(15),
+    reader.IsDBNull(16) ? [] : reader.GetFieldValue<string[]>(16),
+    reader.IsDBNull(17) ? [] : reader.GetFieldValue<string[]>(17),
+    reader.IsDBNull(18) ? [] : reader.GetFieldValue<string[]>(18),
+    reader.IsDBNull(19) ? null : reader.GetString(19),
+    reader.IsDBNull(20) ? null : reader.GetString(20),
+    JsonDocument.Parse(reader.GetString(21)).RootElement.Clone(),
+    reader.IsDBNull(22) ? [] : reader.GetFieldValue<string[]>(22),
+    reader.IsDBNull(23) ? null : reader.GetInt32(23),
+    reader.IsDBNull(24) ? null : reader.GetInt32(24),
+    reader.IsDBNull(25) ? null : reader.GetString(25),
+    JsonDocument.Parse(reader.GetString(26)).RootElement.Clone(),
+    reader.GetDateTime(27),
+    reader.GetDateTime(28));
 
 static PartyCharacterEventDto ReadPartyCharacterEvent(NpgsqlDataReader reader) => new(
     reader.GetGuid(0),
@@ -2581,19 +3166,24 @@ static async Task<CampaignDto?> LoadCampaign(Guid campaignId, NpgsqlDataSource d
     return await reader.ReadAsync() ? ReadCampaign(reader) : null;
 }
 
-static async Task<List<PartyCharacterDto>> LoadParty(Guid campaignId, NpgsqlDataSource db)
+static async Task<List<PartyCharacterDto>> LoadParty(Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
 {
     const string sql = """
-        SELECT id, campaign_id, name, class_name, race, level, hp_current, hp_max, temp_hp,
-               armor_class, initiative_modifier, passive_perception, conditions, notes, created_at, updated_at
+        SELECT id, campaign_id, name, player_name, ancestry, class_summary, level, armor_class,
+               hp_max, hp_current, temp_hp, initiative_modifier, passive_perception, passive_insight,
+               passive_investigation, saving_throw_proficiencies, skill_proficiencies, languages,
+               senses, speed, spellcasting, limited_resources, conditions, death_save_successes,
+               death_save_failures, notes, metadata, created_at, updated_at
         FROM party_characters
         WHERE campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
           AND archived_at IS NULL
         ORDER BY created_at ASC
         """;
     var party = new List<PartyCharacterDto>();
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
     await using var reader = await cmd.ExecuteReaderAsync();
     while (await reader.ReadAsync())
     {
@@ -2601,6 +3191,286 @@ static async Task<List<PartyCharacterDto>> LoadParty(Guid campaignId, NpgsqlData
     }
 
     return party;
+}
+
+static async Task<CombatDto?> LoadActiveCombat(Guid campaignId, Guid? sessionId, string clientOwnerId, NpgsqlDataSource db)
+{
+    const string sql = """
+        SELECT id
+        FROM combats
+        WHERE campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+          AND ended_at IS NULL
+          AND COALESCE(session_id, '00000000-0000-0000-0000-000000000000'::uuid) =
+              COALESCE(@sessionId, '00000000-0000-0000-0000-000000000000'::uuid)
+        ORDER BY started_at DESC
+        LIMIT 1
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    cmd.Parameters.Add(new NpgsqlParameter("sessionId", NpgsqlDbType.Uuid) { Value = (object?)sessionId ?? DBNull.Value });
+    var combatId = await cmd.ExecuteScalarAsync();
+    return combatId is Guid id ? await LoadCombat(id, clientOwnerId, db) : null;
+}
+
+static async Task<CombatDto?> LoadCombatByCombatant(Guid combatantId, string clientOwnerId, NpgsqlDataSource db)
+{
+    const string sql = """
+        SELECT combats.id
+        FROM combatants
+        JOIN combats ON combats.id = combatants.combat_id
+        WHERE combatants.id = @combatantId
+          AND combats.client_owner_id = @clientOwnerId
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("combatantId", combatantId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    var combatId = await cmd.ExecuteScalarAsync();
+    return combatId is Guid id ? await LoadCombat(id, clientOwnerId, db) : null;
+}
+
+static async Task<CombatDto?> LoadCombat(Guid combatId, string clientOwnerId, NpgsqlDataSource db)
+{
+    const string combatSql = """
+        SELECT id, campaign_id, session_id, name, round_number, current_turn_index, metadata, started_at, ended_at, updated_at
+        FROM combats
+        WHERE id = @combatId
+          AND client_owner_id = @clientOwnerId
+        """;
+
+    Guid id;
+    Guid campaignId;
+    Guid? sessionId;
+    string name;
+    int roundNumber;
+    int currentTurnIndex;
+    JsonElement metadata;
+    DateTime startedAt;
+    DateTime? endedAt;
+    DateTime updatedAt;
+
+    await using (var cmd = db.CreateCommand(combatSql))
+    {
+        cmd.Parameters.AddWithValue("combatId", combatId);
+        cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+        await using var reader = await cmd.ExecuteReaderAsync();
+        if (!await reader.ReadAsync())
+        {
+            return null;
+        }
+
+        id = reader.GetGuid(0);
+        campaignId = reader.GetGuid(1);
+        sessionId = reader.IsDBNull(2) ? null : reader.GetGuid(2);
+        name = reader.GetString(3);
+        roundNumber = reader.GetInt32(4);
+        currentTurnIndex = reader.GetInt32(5);
+        metadata = JsonDocument.Parse(reader.GetString(6)).RootElement.Clone();
+        startedAt = reader.GetDateTime(7);
+        endedAt = reader.IsDBNull(8) ? null : reader.GetDateTime(8);
+        updatedAt = reader.GetDateTime(9);
+    }
+
+    var combatants = await LoadCombatants(combatId, db);
+    var boundedTurnIndex = combatants.Count == 0 ? 0 : Math.Min(currentTurnIndex, combatants.Count - 1);
+    Guid? currentCombatantId = combatants.Count == 0 ? null : combatants[boundedTurnIndex].Id;
+
+    return new CombatDto(
+        id,
+        campaignId,
+        sessionId,
+        name,
+        roundNumber,
+        boundedTurnIndex,
+        currentCombatantId,
+        metadata,
+        startedAt,
+        endedAt,
+        updatedAt,
+        combatants);
+}
+
+static async Task<List<CombatantDto>> LoadCombatants(Guid combatId, NpgsqlDataSource db)
+{
+    const string sql = """
+        SELECT id, combat_id, combatant_type, name, initiative, turn_order, hp_current, hp_max, temp_hp,
+               armor_class, conditions, concentrating, notes, source_type, source_id, source_metadata, created_at, updated_at
+        FROM combatants
+        WHERE combat_id = @combatId
+        ORDER BY initiative DESC NULLS LAST, turn_order ASC, created_at ASC
+        """;
+
+    var combatants = new List<CombatantDto>();
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("combatId", combatId);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+        combatants.Add(ReadCombatant(reader));
+    }
+    return combatants;
+}
+
+static CombatantDto ReadCombatant(NpgsqlDataReader reader) => new(
+    reader.GetGuid(0),
+    reader.GetGuid(1),
+    reader.GetString(2),
+    reader.GetString(3),
+    reader.IsDBNull(4) ? null : reader.GetInt32(4),
+    reader.GetInt32(5),
+    reader.IsDBNull(6) ? null : reader.GetInt32(6),
+    reader.IsDBNull(7) ? null : reader.GetInt32(7),
+    reader.IsDBNull(8) ? null : reader.GetInt32(8),
+    reader.IsDBNull(9) ? null : reader.GetInt32(9),
+    ReadJsonStringArray(reader.GetString(10)),
+    reader.GetBoolean(11),
+    reader.IsDBNull(12) ? null : reader.GetString(12),
+    reader.IsDBNull(13) ? null : reader.GetString(13),
+    reader.IsDBNull(14) ? null : reader.GetGuid(14),
+    JsonDocument.Parse(reader.GetString(15)).RootElement.Clone(),
+    reader.GetDateTime(16),
+    reader.GetDateTime(17));
+
+static string[] ReadJsonStringArray(string json)
+{
+    try
+    {
+        using var document = JsonDocument.Parse(json);
+        if (document.RootElement.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+        return document.RootElement.EnumerateArray()
+            .Where(item => item.ValueKind == JsonValueKind.String)
+            .Select(item => item.GetString()?.Trim())
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+    catch (JsonException)
+    {
+        return [];
+    }
+}
+
+static void AddCombatantParameters(NpgsqlCommand cmd, CombatantWriteRequest request)
+{
+    var combatantType = NormalizeCombatantType(request.CombatantType);
+    cmd.Parameters.AddWithValue("combatantType", combatantType);
+    cmd.Parameters.AddWithValue("name", request.Name.Trim());
+    cmd.Parameters.AddWithValue("initiative", (object?)request.Initiative ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("hpCurrent", (object?)request.HpCurrent ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("hpMax", (object?)request.HpMax ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("tempHp", (object?)request.TempHp ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("armorClass", (object?)request.ArmorClass ?? DBNull.Value);
+    cmd.Parameters.Add(new NpgsqlParameter("conditions", NpgsqlDbType.Jsonb)
+    {
+        Value = JsonSerializer.Serialize(NormalizeConditions(request.Conditions))
+    });
+    cmd.Parameters.AddWithValue("concentrating", request.Concentrating ?? false);
+    cmd.Parameters.AddWithValue("notes", (object?)request.Notes?.Trim() ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("sourceType", (object?)request.SourceType?.Trim() ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("sourceId", (object?)request.SourceId ?? DBNull.Value);
+    cmd.Parameters.Add(new NpgsqlParameter("sourceMetadata", NpgsqlDbType.Jsonb)
+    {
+        Value = request.SourceMetadata?.GetRawText() ?? "{}"
+    });
+}
+
+static string NormalizeCombatantType(string? value)
+{
+    var normalized = value?.Trim().ToLowerInvariant();
+    return normalized is "pc" or "npc" or "monster" ? normalized : "monster";
+}
+
+static string[] NormalizeConditions(string[]? values) =>
+    values?
+        .Select(value => value.Trim())
+        .Where(value => !string.IsNullOrWhiteSpace(value))
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .Take(20)
+        .ToArray() ?? [];
+
+static string? ValidateCombatantInput(CombatantWriteRequest request)
+{
+    if (string.IsNullOrWhiteSpace(request.Name))
+    {
+        return "Combatant name is required.";
+    }
+    if (request.HpCurrent is < 0 || request.HpMax is < 0 || request.TempHp is < 0)
+    {
+        return "HP values cannot be negative.";
+    }
+    if (request.HpCurrent is int hpCurrent && request.HpMax is int hpMax && hpCurrent > hpMax)
+    {
+        return "Current HP cannot exceed max HP.";
+    }
+    if (request.ArmorClass is < 0)
+    {
+        return "Armor class cannot be negative.";
+    }
+    return null;
+}
+
+static async Task<bool> CombatantSourceBelongsToScope(CombatantWriteRequest request, Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
+{
+    if (!string.Equals(request.SourceType?.Trim(), "party_character", StringComparison.OrdinalIgnoreCase))
+    {
+        return true;
+    }
+    if (request.SourceId is not Guid partyMemberId)
+    {
+        return false;
+    }
+    return await LoadPartyCharacter(partyMemberId, campaignId, clientOwnerId, db) is not null;
+}
+
+static async Task<CombatDto?> AdvanceCombatTurn(Guid combatId, string clientOwnerId, NpgsqlDataSource db, int direction)
+{
+    var combat = await LoadCombat(combatId, clientOwnerId, db);
+    if (combat is null || combat.EndedAt is not null)
+    {
+        return null;
+    }
+    if (combat.Combatants.Count == 0)
+    {
+        return combat;
+    }
+
+    var nextIndex = combat.CurrentTurnIndex + direction;
+    var nextRound = combat.RoundNumber;
+    if (nextIndex >= combat.Combatants.Count)
+    {
+        nextIndex = 0;
+        nextRound += 1;
+    }
+    else if (nextIndex < 0)
+    {
+        nextIndex = combat.RoundNumber > 1 ? combat.Combatants.Count - 1 : 0;
+        nextRound = Math.Max(1, combat.RoundNumber - 1);
+    }
+
+    const string sql = """
+        UPDATE combats
+        SET current_turn_index = @currentTurnIndex,
+            round_number = @roundNumber,
+            updated_at = now()
+        WHERE id = @combatId
+          AND client_owner_id = @clientOwnerId
+          AND ended_at IS NULL
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("combatId", combatId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    cmd.Parameters.AddWithValue("currentTurnIndex", nextIndex);
+    cmd.Parameters.AddWithValue("roundNumber", nextRound);
+    await cmd.ExecuteNonQueryAsync();
+    return await LoadCombat(combatId, clientOwnerId, db);
 }
 
 static async Task<CampaignMemoryDto> LoadCampaignMemory(Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
@@ -2633,13 +3503,18 @@ static async Task<CampaignMemoryDto> LoadCampaignMemory(Guid campaignId, string 
     return new CampaignMemoryDto(npcs, quests, locations, encounters, events, hooks);
 }
 
-static async Task<PartyCharacterDto?> LoadPartyCharacter(Guid characterId, NpgsqlDataSource db)
+static async Task<PartyCharacterDto?> LoadPartyCharacter(Guid characterId, Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
 {
     const string sql = """
-        SELECT id, campaign_id, name, class_name, race, level, hp_current, hp_max, temp_hp,
-               armor_class, initiative_modifier, passive_perception, conditions, notes, created_at, updated_at
+        SELECT id, campaign_id, name, player_name, ancestry, class_summary, level, armor_class,
+               hp_max, hp_current, temp_hp, initiative_modifier, passive_perception, passive_insight,
+               passive_investigation, saving_throw_proficiencies, skill_proficiencies, languages,
+               senses, speed, spellcasting, limited_resources, conditions, death_save_successes,
+               death_save_failures, notes, metadata, created_at, updated_at
         FROM party_characters
         WHERE id = @characterId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
           AND archived_at IS NULL
           AND EXISTS (
             SELECT 1 FROM campaigns c
@@ -2650,6 +3525,8 @@ static async Task<PartyCharacterDto?> LoadPartyCharacter(Guid characterId, Npgsq
 
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("characterId", characterId);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
     await using var reader = await cmd.ExecuteReaderAsync();
     return await reader.ReadAsync() ? ReadPartyCharacter(reader) : null;
 }
@@ -2670,23 +3547,54 @@ static async Task<List<PartyCharacterEventDto>> LoadPartyEvents(string sql, Npgs
 
 static void AddPartyCharacterParameters(NpgsqlCommand cmd, PartyCharacterWriteRequest request)
 {
-    cmd.Parameters.AddWithValue("className", BlankToDbNull(request.ClassName));
-    cmd.Parameters.AddWithValue("race", BlankToDbNull(request.Race));
+    cmd.Parameters.AddWithValue("playerName", BlankToDbNull(request.PlayerName));
+    cmd.Parameters.AddWithValue("ancestry", BlankToDbNull(request.Ancestry));
+    cmd.Parameters.AddWithValue("classSummary", BlankToDbNull(request.ClassSummary));
     cmd.Parameters.AddWithValue("level", request.Level < 1 ? 1 : request.Level);
-    cmd.Parameters.AddWithValue("hpCurrent", (object?)request.HpCurrent ?? DBNull.Value);
-    cmd.Parameters.AddWithValue("hpMax", (object?)request.HpMax ?? DBNull.Value);
-    cmd.Parameters.AddWithValue("tempHp", (object?)request.TempHp ?? DBNull.Value);
     cmd.Parameters.AddWithValue("armorClass", (object?)request.ArmorClass ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("maxHp", (object?)request.MaxHp ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("currentHp", (object?)request.CurrentHp ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("tempHp", (object?)request.TempHp ?? DBNull.Value);
     cmd.Parameters.AddWithValue("initiativeModifier", (object?)request.InitiativeModifier ?? DBNull.Value);
     cmd.Parameters.AddWithValue("passivePerception", (object?)request.PassivePerception ?? DBNull.Value);
-    cmd.Parameters.Add(new NpgsqlParameter("conditions", NpgsqlDbType.Array | NpgsqlDbType.Text)
+    cmd.Parameters.AddWithValue("passiveInsight", (object?)request.PassiveInsight ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("passiveInvestigation", (object?)request.PassiveInvestigation ?? DBNull.Value);
+    AddTextArrayParameter(cmd, "savingThrowProficiencies", request.SavingThrowProficiencies);
+    AddTextArrayParameter(cmd, "skillProficiencies", request.SkillProficiencies);
+    AddTextArrayParameter(cmd, "languages", request.Languages);
+    AddTextArrayParameter(cmd, "senses", request.Senses);
+    cmd.Parameters.AddWithValue("speed", BlankToDbNull(request.Speed));
+    cmd.Parameters.AddWithValue("spellcasting", BlankToDbNull(request.Spellcasting));
+    cmd.Parameters.Add(new NpgsqlParameter("limitedResources", NpgsqlDbType.Jsonb)
     {
-        Value = request.Conditions is { Length: > 0 }
-            ? request.Conditions.Where(condition => !string.IsNullOrWhiteSpace(condition)).Select(condition => condition.Trim()).ToArray()
-            : DBNull.Value
+        Value = request.LimitedResources?.GetRawText() ?? "{}"
     });
+    AddTextArrayParameter(cmd, "conditions", request.Conditions);
+    cmd.Parameters.AddWithValue("deathSaveSuccesses", (object?)request.DeathSaveSuccesses ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("deathSaveFailures", (object?)request.DeathSaveFailures ?? DBNull.Value);
     cmd.Parameters.AddWithValue("notes", BlankToDbNull(request.Notes));
+    cmd.Parameters.Add(new NpgsqlParameter("metadata", NpgsqlDbType.Jsonb)
+    {
+        Value = request.Metadata?.GetRawText() ?? "{}"
+    });
 }
+
+static void AddTextArrayParameter(NpgsqlCommand cmd, string name, string[]? values)
+{
+    var normalized = NormalizeStringArray(values);
+    cmd.Parameters.Add(new NpgsqlParameter(name, NpgsqlDbType.Array | NpgsqlDbType.Text)
+    {
+        Value = normalized.Length > 0 ? normalized : DBNull.Value
+    });
+}
+
+static string[] NormalizeStringArray(string[]? values) =>
+    values?
+        .Select(value => value.Trim())
+        .Where(value => !string.IsNullOrWhiteSpace(value))
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .Take(30)
+        .ToArray() ?? [];
 
 static object BlankToDbNull(string? value) =>
     string.IsNullOrWhiteSpace(value) ? DBNull.Value : value.Trim();
@@ -2892,19 +3800,23 @@ static string? NormalizeUploadFilename(string? filename)
     return basename[..Math.Min(basename.Length, maxBasenameLength)] + extension;
 }
 
-static string? ValidatePartyCharacterInput(int level, int? hpCurrent, int? hpMax, int? tempHp)
+static string? ValidatePartyCharacterInput(int level, int? currentHp, int? maxHp, int? tempHp, int? deathSaveSuccesses, int? deathSaveFailures)
 {
     if (level < 1)
     {
         return "Level must be at least 1.";
     }
-    if (hpCurrent is < 0 || hpMax is < 0 || tempHp is < 0)
+    if (currentHp is < 0 || maxHp is < 0 || tempHp is < 0)
     {
         return "HP values cannot be negative.";
     }
-    if (hpCurrent is not null && hpMax is not null && hpCurrent > hpMax + (tempHp ?? 0))
+    if (currentHp is not null && maxHp is not null && currentHp > maxHp + (tempHp ?? 0))
     {
         return "Current HP cannot be greater than max HP unless temp HP covers the excess.";
+    }
+    if (deathSaveSuccesses is < 0 or > 3 || deathSaveFailures is < 0 or > 3)
+    {
+        return "Death saves must be between 0 and 3.";
     }
     return null;
 }
@@ -2915,7 +3827,7 @@ static string BuildPartyUpdateTitle(PartyCharacterDto before, PartyCharacterDto 
     {
         return $"Level changed to {after.Level}";
     }
-    if (before.HpCurrent != after.HpCurrent || before.TempHp != after.TempHp)
+    if (before.CurrentHp != after.CurrentHp || before.TempHp != after.TempHp)
     {
         return "HP updated";
     }
@@ -2925,6 +3837,7 @@ static string BuildPartyUpdateTitle(PartyCharacterDto before, PartyCharacterDto 
 static async Task<PartyCharacterEventDto> InsertPartyEvent(
     NpgsqlDataSource db,
     Guid campaignId,
+    string clientOwnerId,
     Guid characterId,
     string eventType,
     string? title,
@@ -2935,14 +3848,15 @@ static async Task<PartyCharacterEventDto> InsertPartyEvent(
 {
     const string sql = """
         INSERT INTO party_character_events
-          (campaign_id, character_id, event_type, title, description, before_state, after_state, session_id)
+          (campaign_id, client_owner_id, character_id, event_type, title, description, before_state, after_state, session_id)
         VALUES
-          (@campaignId, @characterId, @eventType, @title, @description, @beforeState, @afterState, @sessionId)
+          (@campaignId, @clientOwnerId, @characterId, @eventType, @title, @description, @beforeState, @afterState, @sessionId)
         RETURNING id, campaign_id, character_id, event_type, title, description, before_state, after_state, session_id, created_at
         """;
 
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
     cmd.Parameters.AddWithValue("characterId", characterId);
     cmd.Parameters.AddWithValue("eventType", eventType);
     cmd.Parameters.AddWithValue("title", BlankToDbNull(title));
@@ -3765,17 +4679,30 @@ public record PartyCharacterDto(
     Guid Id,
     Guid CampaignId,
     string Name,
-    string? ClassName,
-    string? Race,
+    string? PlayerName,
+    string? Ancestry,
+    string? ClassSummary,
     int Level,
-    int? HpCurrent,
-    int? HpMax,
-    int? TempHp,
     int? ArmorClass,
+    int? MaxHp,
+    int? CurrentHp,
+    int? TempHp,
     int? InitiativeModifier,
     int? PassivePerception,
+    int? PassiveInsight,
+    int? PassiveInvestigation,
+    string[] SavingThrowProficiencies,
+    string[] SkillProficiencies,
+    string[] Languages,
+    string[] Senses,
+    string? Speed,
+    string? Spellcasting,
+    JsonElement LimitedResources,
     string[] Conditions,
+    int? DeathSaveSuccesses,
+    int? DeathSaveFailures,
     string? Notes,
+    JsonElement Metadata,
     DateTime CreatedAt,
     DateTime UpdatedAt);
 
@@ -3816,48 +4743,87 @@ public record UpdateCampaignRequest(string? Name, string? Description, string? S
 
 public interface PartyCharacterWriteRequest
 {
-    string? ClassName { get; }
-    string? Race { get; }
+    string? PlayerName { get; }
+    string? Ancestry { get; }
+    string? ClassSummary { get; }
     int Level { get; }
-    int? HpCurrent { get; }
-    int? HpMax { get; }
-    int? TempHp { get; }
     int? ArmorClass { get; }
+    int? MaxHp { get; }
+    int? CurrentHp { get; }
+    int? TempHp { get; }
     int? InitiativeModifier { get; }
     int? PassivePerception { get; }
+    int? PassiveInsight { get; }
+    int? PassiveInvestigation { get; }
+    string[]? SavingThrowProficiencies { get; }
+    string[]? SkillProficiencies { get; }
+    string[]? Languages { get; }
+    string[]? Senses { get; }
+    string? Speed { get; }
+    string? Spellcasting { get; }
+    JsonElement? LimitedResources { get; }
     string[]? Conditions { get; }
+    int? DeathSaveSuccesses { get; }
+    int? DeathSaveFailures { get; }
     string? Notes { get; }
+    JsonElement? Metadata { get; }
 }
 
 public record CreatePartyCharacterRequest(
     string Name,
-    string? ClassName,
-    string? Race,
+    string? PlayerName,
+    string? Ancestry,
+    string? ClassSummary,
     int Level,
-    int? HpCurrent,
-    int? HpMax,
-    int? TempHp,
     int? ArmorClass,
+    int? MaxHp,
+    int? CurrentHp,
+    int? TempHp,
     int? InitiativeModifier,
     int? PassivePerception,
+    int? PassiveInsight,
+    int? PassiveInvestigation,
+    string[]? SavingThrowProficiencies,
+    string[]? SkillProficiencies,
+    string[]? Languages,
+    string[]? Senses,
+    string? Speed,
+    string? Spellcasting,
+    JsonElement? LimitedResources,
     string[]? Conditions,
-    string? Notes) : PartyCharacterWriteRequest;
+    int? DeathSaveSuccesses,
+    int? DeathSaveFailures,
+    string? Notes,
+    JsonElement? Metadata) : PartyCharacterWriteRequest;
 
 public record UpdatePartyCharacterRequest(
     string Name,
-    string? ClassName,
-    string? Race,
+    string? PlayerName,
+    string? Ancestry,
+    string? ClassSummary,
     int Level,
-    int? HpCurrent,
-    int? HpMax,
-    int? TempHp,
     int? ArmorClass,
+    int? MaxHp,
+    int? CurrentHp,
+    int? TempHp,
     int? InitiativeModifier,
     int? PassivePerception,
+    int? PassiveInsight,
+    int? PassiveInvestigation,
+    string[]? SavingThrowProficiencies,
+    string[]? SkillProficiencies,
+    string[]? Languages,
+    string[]? Senses,
+    string? Speed,
+    string? Spellcasting,
+    JsonElement? LimitedResources,
     string[]? Conditions,
-    string? Notes) : PartyCharacterWriteRequest;
+    int? DeathSaveSuccesses,
+    int? DeathSaveFailures,
+    string? Notes,
+    JsonElement? Metadata) : PartyCharacterWriteRequest;
 
-public record UpdatePartyHpRequest(int? HpCurrent, int? TempHp, string? Note);
+public record UpdatePartyHpRequest(int? CurrentHp, int? TempHp, string[]? Conditions, string? Note);
 public record UpdatePartyLevelRequest(int Level, string? Note);
 public record CreatePartyEventRequest(string EventType, string? Title, string? Description, Guid? SessionId);
 
@@ -3945,6 +4911,40 @@ public record EncounterDto(
     string? Outcome,
     JsonElement Metadata,
     DateTime CreatedAt);
+
+public record CombatDto(
+    Guid Id,
+    Guid CampaignId,
+    Guid? SessionId,
+    string Name,
+    int RoundNumber,
+    int CurrentTurnIndex,
+    Guid? CurrentCombatantId,
+    JsonElement Metadata,
+    DateTime StartedAt,
+    DateTime? EndedAt,
+    DateTime UpdatedAt,
+    IReadOnlyList<CombatantDto> Combatants);
+
+public record CombatantDto(
+    Guid Id,
+    Guid CombatId,
+    string CombatantType,
+    string Name,
+    int? Initiative,
+    int TurnOrder,
+    int? HpCurrent,
+    int? HpMax,
+    int? TempHp,
+    int? ArmorClass,
+    string[] Conditions,
+    bool Concentrating,
+    string? Notes,
+    string? SourceType,
+    Guid? SourceId,
+    JsonElement SourceMetadata,
+    DateTime CreatedAt,
+    DateTime UpdatedAt);
 
 public record MemoryEventDto(
     Guid Id,
@@ -4091,6 +5091,40 @@ public record SaveEncounterRequest(
     Guid? SessionId,
     SaveImageMetadata? Image);
 
+public record StartCombatRequest(Guid? SessionId, string? Name);
+
+public interface CombatantWriteRequest
+{
+    string Name { get; }
+    string? CombatantType { get; }
+    int? Initiative { get; }
+    int? HpCurrent { get; }
+    int? HpMax { get; }
+    int? TempHp { get; }
+    int? ArmorClass { get; }
+    string[]? Conditions { get; }
+    bool? Concentrating { get; }
+    string? Notes { get; }
+    string? SourceType { get; }
+    Guid? SourceId { get; }
+    JsonElement? SourceMetadata { get; }
+}
+
+public record SaveCombatantRequest(
+    string Name,
+    string? CombatantType,
+    int? Initiative,
+    int? HpCurrent,
+    int? HpMax,
+    int? TempHp,
+    int? ArmorClass,
+    string[]? Conditions,
+    bool? Concentrating,
+    string? Notes,
+    string? SourceType,
+    Guid? SourceId,
+    JsonElement? SourceMetadata) : CombatantWriteRequest;
+
 public record SaveImageMetadata(
     string? ImageUrl,
     string? ImagePrompt,
@@ -4108,7 +5142,8 @@ public record AiWorkerChatRequest(
     ChatContext Context,
     CampaignDto Campaign,
     IReadOnlyList<PartyCharacterDto> Party,
-    SessionDto? Session);
+    SessionDto? Session,
+    CombatDto? ActiveCombat);
 
 public record AiWorkerPromptSuggestionRequest(
     Guid CampaignId,
@@ -4171,6 +5206,50 @@ public record IngestDocumentResponse(
     int ChunkCount,
     string EmbeddingModel,
     bool MockEmbeddings);
+
+public record RulesIngestRequest(
+    string? ImportPath,
+    string? Ruleset,
+    string? Version,
+    string? Title,
+    string? LicenseName,
+    string? LicenseUrl,
+    string? SourceUrl);
+
+public record RulesIngestResponse(
+    Guid SourceId,
+    string Ruleset,
+    string Version,
+    int DocumentCount,
+    int ChunkCount,
+    int ChangedDocumentCount,
+    string EmbeddingModel,
+    bool MockEmbeddings);
+
+public record RulesSearchRequest(
+    string Query,
+    string? Ruleset,
+    string? Version,
+    int? Limit);
+
+public record RulesSearchResponse(
+    string Query,
+    string Ruleset,
+    string? Version,
+    IReadOnlyList<RulesSearchMatch> Matches);
+
+public record RulesSearchMatch(
+    Guid ChunkId,
+    Guid DocumentId,
+    string Title,
+    string? Category,
+    string? Heading,
+    string Excerpt,
+    string Ruleset,
+    string Version,
+    string Path,
+    double? Score,
+    JsonElement Citation);
 
 public record CampaignRecapResponse(
     string Recap,

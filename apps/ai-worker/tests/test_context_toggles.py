@@ -12,13 +12,22 @@ def party_member(name: str = "Aria") -> PartyCharacter:
         id=uuid4(),
         campaignId=uuid4(),
         name=name,
+        classSummary="Wizard 4",
+        ancestry="Elf",
         className="Wizard",
         race="Elf",
         level=4,
+        currentHp=22,
+        maxHp=28,
         hpCurrent=22,
         hpMax=28,
         armorClass=13,
         initiativeModifier=3,
+        passivePerception=14,
+        passiveInsight=12,
+        passiveInvestigation=16,
+        savingThrowProficiencies=["Intelligence", "Wisdom"],
+        languages=["Common", "Draconic"],
         notes="Carries the Moon Key.",
     )
 
@@ -64,6 +73,52 @@ class ContextToggleTests(unittest.TestCase):
         self.assertIn("Party snapshot", response.answer)
         self.assertIn("Aria level 4", response.answer)
         self.assertIn("Moon Key", response.answer)
+
+    def test_party_fact_question_reports_highest_passive_perception(self):
+        request = chat_request(
+            "Who has the highest passive perception?",
+            ChatContext(usePartyInfo=True),
+            party=[
+                party_member("Aria"),
+                party_member("Borin").model_copy(update={"passivePerception": 18}),
+            ],
+        )
+
+        response = mock_chat_response(request)
+
+        self.assertIn("Highest passive Perception: Borin at 18.", response.answer)
+
+    def test_party_fact_question_reports_low_hp_without_syncing_combat(self):
+        request = chat_request(
+            "Who is low on HP?",
+            ChatContext(usePartyInfo=True),
+            party=[
+                party_member("Aria"),
+                party_member("Mira").model_copy(update={"currentHp": 10, "maxHp": 34, "hpCurrent": 10, "hpMax": 34}),
+            ],
+        )
+
+        response = mock_chat_response(request)
+
+        self.assertIn("Low on HP: Mira 10/34.", response.answer)
+
+    def test_party_fact_question_reports_language_from_saved_facts(self):
+        request = chat_request("Can anyone speak Draconic?", ChatContext(usePartyInfo=True))
+
+        response = mock_chat_response(request)
+
+        self.assertIn("Yes. Aria can speak Draconic.", response.answer)
+
+    def test_party_fact_question_reports_missing_save_data(self):
+        request = chat_request(
+            "Which save is the party weakest at?",
+            ChatContext(usePartyInfo=True),
+            party=[party_member("Aria").model_copy(update={"savingThrowProficiencies": []})],
+        )
+
+        response = mock_chat_response(request)
+
+        self.assertIn("No saving throw proficiencies are recorded for the party.", response.answer)
 
     def test_mock_response_reflects_campaign_tone_deterministically(self):
         request = chat_request(
@@ -126,10 +181,10 @@ class ContextToggleTests(unittest.TestCase):
         self.assertIn("Aria", {member["name"] for member in encounter["party"]})
 
     def test_rules_retrieval_excludes_homebrew(self):
-        with patch.object(retriever, "_search_chunks", return_value=[]) as search_chunks:
+        with patch.object(retriever, "search_rules_corpus", return_value=[]) as search_rules_corpus:
             retriever.search_rules(uuid4(), "advantage", 4)
 
-        self.assertEqual(search_chunks.call_args.args[3], ["rules", "srd"])
+        self.assertEqual(search_rules_corpus.call_args.args, ("advantage", 4))
 
     def test_homebrew_retrieval_uses_homebrew_source(self):
         with patch.object(retriever, "_search_chunks", return_value=[]) as search_chunks:

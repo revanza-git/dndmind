@@ -44,7 +44,10 @@ _INTENT_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\bconcentration\b",
         r"\bbonus action\b",
         r"\breactions?\b",
+        r"\baction economy\b",
+        r"\bcombat actions?\b",
         r"\bconditions?\b",
+        r"\bconcentration\b",
         r"\bgrappl(?:e|ing)\b",
         r"\bcover\b",
         r"\bdifficult terrain\b",
@@ -278,6 +281,9 @@ def _should_search_rules(request: Any, intent: PromptIntent) -> bool:
     if not getattr(request.context, "useRules", False):
         return False
     if "rules" in intent.detected:
+        return True
+    lower = str(getattr(request, "message", "") or "").lower()
+    if "combat" in intent.detected and any(term in lower for term in ["condition", "concentration", "action economy", "bonus action", "reaction"]):
         return True
     return selected_mode_intent(request.mode) == "rules" and not _strong_non_rules_task(intent)
 

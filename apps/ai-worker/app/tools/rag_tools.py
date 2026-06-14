@@ -43,8 +43,12 @@ def _serialize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "documentId": str(row["document_id"]),
             "title": row["title"],
             "sourceType": row.get("source_type"),
+            "category": row.get("category"),
             "heading": row.get("heading"),
             "content": row["content"],
+            "ruleset": row.get("ruleset"),
+            "version": row.get("version"),
+            "path": row.get("path"),
             "score": row.get("score"),
             "citation": row["citation"],
         }
