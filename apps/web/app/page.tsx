@@ -11,6 +11,8 @@ import {
   Combat,
   Combatant,
   CombatantInput,
+  EncounterPlan,
+  EncounterPlanInput,
   HookStatus,
   KnowledgeDocument,
   MemoryHook,
@@ -27,6 +29,7 @@ import {
   archiveCampaign,
   clearSessionMemory,
   createCampaign,
+  createEncounter,
   createPartyCharacter,
   createPartyCharacterEvent,
   createSession,
@@ -45,6 +48,7 @@ import {
   getArchivedCampaigns,
   getCampaigns,
   getDocuments,
+  getEncounters,
   getParty,
   getPartyCharacterEvents,
   getRecentPartyEvents,
@@ -62,12 +66,14 @@ import {
   searchRules,
   restoreCampaign,
   startCombat,
+  startEncounterCombat,
   summarizeSession,
   updatePartyCharacter,
   updatePartyCharacterHp,
   updatePartyCharacterLevel,
   updateCampaign,
   updateCombatant,
+  updateEncounter,
   updateHook,
   updateSession,
   uploadDocument
@@ -271,6 +277,11 @@ export default function Home() {
   const [isLoadingCombat, setIsLoadingCombat] = useState(false);
   const [isSavingCombat, setIsSavingCombat] = useState(false);
   const [combatStatus, setCombatStatus] = useState<string | null>(null);
+  const [encounters, setEncounters] = useState<EncounterPlan[]>([]);
+  const [isLoadingEncounters, setIsLoadingEncounters] = useState(false);
+  const [isSavingEncounter, setIsSavingEncounter] = useState(false);
+  const [encounterStatus, setEncounterStatus] = useState<string | null>(null);
+  const [editingEncounter, setEditingEncounter] = useState<EncounterPlan | null>(null);
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -385,6 +396,10 @@ export default function Home() {
         setCombat(null);
         setCombatStatus(null);
         setIsLoadingCombat(false);
+        setEncounters([]);
+        setEncounterStatus(null);
+        setEditingEncounter(null);
+        setIsLoadingEncounters(false);
         setDocuments([]);
         setSessions([]);
         setActiveSessionId(null);
@@ -410,6 +425,11 @@ export default function Home() {
     getDocuments(campaignId)
       .then(setDocuments)
       .catch((err: Error) => setError(err.message));
+    setIsLoadingEncounters(true);
+    getEncounters(campaignId)
+      .then(setEncounters)
+      .catch((err: Error) => setError(err.message))
+      .finally(() => setIsLoadingEncounters(false));
     getCampaignMemory(campaignId)
       .then((updatedMemory) => {
         setMemory(updatedMemory);
@@ -934,6 +954,10 @@ export default function Home() {
     setError(null);
     try {
       await deleteEncounter(campaignId, encounterId);
+      setEncounters((current) => current.filter((encounter) => encounter.id !== encounterId));
+      if (editingEncounter?.id === encounterId) {
+        setEditingEncounter(null);
+      }
       setMemory((currentMemory) => ({
         ...currentMemory,
         encounters: currentMemory.encounters.filter((encounter) => encounter.id !== encounterId)
@@ -1328,6 +1352,70 @@ export default function Home() {
     setPartyEvents(updatedEvents);
   }
 
+  async function refreshEncounters() {
+    if (!campaignId) {
+      return;
+    }
+    setEncounters(await getEncounters(campaignId));
+  }
+
+  async function handleSaveEncounterPlan(input: EncounterPlanInput) {
+    if (!campaignId) {
+      return;
+    }
+
+    setIsSavingEncounter(true);
+    setEncounterStatus(null);
+    setError(null);
+    try {
+      if (editingEncounter) {
+        await updateEncounter(campaignId, editingEncounter.id, { ...input, sessionId: input.sessionId ?? activeSessionId });
+        setEncounterStatus("Encounter updated");
+      } else {
+        await createEncounter(campaignId, { ...input, sessionId: input.sessionId ?? activeSessionId });
+        setEncounterStatus("Encounter saved");
+      }
+      const [updatedEncounters, updatedMemory, updatedDocuments] = await Promise.all([
+        getEncounters(campaignId),
+        getCampaignMemory(campaignId),
+        getDocuments(campaignId)
+      ]);
+      setEncounters(updatedEncounters);
+      setMemory(updatedMemory);
+      setMemoryError(null);
+      setDocuments(updatedDocuments);
+      setEditingEncounter(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "DNDMind could not save that encounter. Please try again.");
+    } finally {
+      setIsSavingEncounter(false);
+    }
+  }
+
+  async function handleStartEncounterCombat(encounter: EncounterPlan) {
+    if (!campaignId) {
+      return;
+    }
+
+    setIsSavingEncounter(true);
+    setEncounterStatus(null);
+    setCombatStatus(null);
+    setError(null);
+    try {
+      const started = await startEncounterCombat(campaignId, encounter.id, {
+        sessionId: activeSessionId ?? encounter.sessionId,
+        includeParty: true
+      });
+      setCombat(started);
+      setCombatStatus(`Combat started from ${encounter.title}`);
+      await refreshEncounters();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "DNDMind could not start combat from that encounter. Please try again.");
+    } finally {
+      setIsSavingEncounter(false);
+    }
+  }
+
   async function handleSavePartyCharacter(input: PartyCharacterInput) {
     if (!campaignId) {
       return;
@@ -1647,6 +1735,7 @@ export default function Home() {
 
       const updatedMemory = await getCampaignMemory(campaignId);
       setMemory(savedEncounter ? mergeSavedEncounter(updatedMemory, savedEncounter) : updatedMemory);
+      setEncounters(await getEncounters(campaignId));
       setMemoryError(null);
       setSessions(await getSessions(campaignId));
     } catch (err) {
@@ -2613,14 +2702,19 @@ export default function Home() {
             />
           </section>
 
-          <section id="encounters" className="scroll-mt-4">
-            <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-copper">Saved Encounters</h2>
-            <SavedEncountersSection
-              encounters={memory.encounters}
-              isLoading={isLoadingMemory}
-              error={memoryError}
+          <section id="encounters" className="scroll-mt-4 mt-7">
+            <EncounterPlannerSection
+              encounters={encounters}
+              activeEncounter={editingEncounter}
+              isLoading={isLoadingEncounters}
+              isSaving={isSavingEncounter}
+              status={encounterStatus}
               deletingEncounterId={deletingEncounterId}
+              onNew={() => setEditingEncounter(null)}
+              onEdit={setEditingEncounter}
+              onSave={handleSaveEncounterPlan}
               onDeleteEncounter={handleDeleteEncounter}
+              onStartCombat={handleStartEncounterCombat}
             />
           </section>
 
@@ -3244,6 +3338,359 @@ function CombatantForm({
       </div>
     </form>
   );
+}
+
+function EncounterPlannerSection({
+  encounters,
+  activeEncounter,
+  isLoading,
+  isSaving,
+  status,
+  deletingEncounterId,
+  onNew,
+  onEdit,
+  onSave,
+  onDeleteEncounter,
+  onStartCombat
+}: {
+  encounters: EncounterPlan[];
+  activeEncounter: EncounterPlan | null;
+  isLoading: boolean;
+  isSaving: boolean;
+  status: string | null;
+  deletingEncounterId: string | null;
+  onNew: () => void;
+  onEdit: (encounter: EncounterPlan) => void;
+  onSave: (input: EncounterPlanInput) => Promise<void>;
+  onDeleteEncounter: (encounterId: string) => Promise<void>;
+  onStartCombat: (encounter: EncounterPlan) => Promise<void>;
+}) {
+  const [isFormOpen, setIsFormOpen] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeEncounter) {
+      setIsFormOpen(true);
+    }
+  }, [activeEncounter]);
+
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-copper">Encounters</h2>
+        <button
+          type="button"
+          onClick={() => {
+            onNew();
+            setIsFormOpen((current) => !current);
+          }}
+          disabled={isSaving}
+          className="rounded-md bg-copper px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-white shadow-sm transition hover:bg-ember disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {isFormOpen && !activeEncounter ? "Close" : "New"}
+        </button>
+      </div>
+
+      {(isFormOpen || activeEncounter) && (
+        <EncounterPlanForm
+          key={activeEncounter?.id ?? "new-encounter"}
+          encounter={activeEncounter}
+          isSaving={isSaving}
+          onCancel={() => {
+            onNew();
+            setIsFormOpen(false);
+          }}
+          onSubmit={async (input) => {
+            await onSave(input);
+            setIsFormOpen(false);
+          }}
+        />
+      )}
+
+      <div className="mt-3 overflow-hidden rounded-lg border border-moss/15 bg-white shadow-sm">
+        {isLoading && <p className="px-3 py-3 text-sm text-moss/70">Loading encounters...</p>}
+        {!isLoading && encounters.length === 0 && (
+          <div className="p-3 text-sm leading-6 text-moss/75">
+            <p>No encounter plans yet.</p>
+            <button
+              type="button"
+              onClick={() => setIsFormOpen(true)}
+              className="mt-3 rounded-md border border-copper px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-copper transition hover:bg-copper hover:text-white"
+            >
+              Build Encounter
+            </button>
+          </div>
+        )}
+        {!isLoading && encounters.map((encounter) => {
+          const estimate = normalizedDifficultyEstimate(encounter.difficultyEstimate);
+          const monsters = Array.isArray(encounter.monsters) ? encounter.monsters : [];
+          const isDeleting = deletingEncounterId === encounter.id;
+          const isConfirming = confirmDeleteId === encounter.id;
+          return (
+            <article key={encounter.id} className="border-b border-moss/10 p-3 last:border-b-0">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="break-words text-sm font-semibold leading-5 text-ink">{encounter.title}</h3>
+                    <EncounterMetaPill value={encounter.status} />
+                    <EncounterMetaPill value={estimate.difficulty || encounter.difficultyTarget || "Unknown"} />
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-xs leading-5 text-moss/75">
+                    {[encounter.environment, encounter.objective, encounter.description].filter(Boolean).join(" · ") || "Planned encounter"}
+                  </p>
+                  <p className="mt-1 text-xs font-semibold text-moss/65">
+                    {monsters.length} lineup item{monsters.length === 1 ? "" : "s"} · {estimate.adjustedXp} adjusted XP
+                  </p>
+                </div>
+                <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+                  <button type="button" onClick={() => onEdit(encounter)} disabled={isSaving} className="rounded-md border border-moss/15 px-2 py-1 text-xs font-semibold text-moss hover:border-copper disabled:cursor-not-allowed disabled:opacity-50">
+                    Edit
+                  </button>
+                  <button type="button" onClick={() => onStartCombat(encounter)} disabled={isSaving || encounter.status === "completed"} className="rounded-md bg-ink px-2 py-1 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">
+                    Start
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!isConfirming) {
+                        setConfirmDeleteId(encounter.id);
+                        return;
+                      }
+                      await onDeleteEncounter(encounter.id);
+                      setConfirmDeleteId(null);
+                    }}
+                    disabled={isDeleting}
+                    className={`rounded-md border px-2 py-1 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50 ${isConfirming ? "border-ember bg-ember text-white" : "border-ember/30 text-ember hover:bg-ember/10"}`}
+                  >
+                    {isDeleting ? "Deleting" : isConfirming ? "Delete?" : "Delete"}
+                  </button>
+                </div>
+              </div>
+
+              <EncounterDifficultySummary estimate={estimate} />
+              {encounter.tactics && <p className="mt-2 line-clamp-2 text-xs leading-5 text-moss/70">{encounter.tactics}</p>}
+            </article>
+          );
+        })}
+      </div>
+
+      {status && <p className="mt-2 rounded-md bg-mist px-3 py-2 text-xs font-semibold text-moss">{status}</p>}
+    </div>
+  );
+}
+
+function EncounterPlanForm({
+  encounter,
+  isSaving,
+  onCancel,
+  onSubmit
+}: {
+  encounter: EncounterPlan | null;
+  isSaving: boolean;
+  onCancel: () => void;
+  onSubmit: (input: EncounterPlanInput) => Promise<void>;
+}) {
+  const [form, setForm] = useState({
+    title: encounter?.title ?? "",
+    description: encounter?.description ?? "",
+    environment: encounter?.environment ?? "",
+    objective: encounter?.objective ?? "",
+    difficultyTarget: encounter?.difficultyTarget ?? "Medium",
+    status: encounter?.status ?? "planned",
+    monsters: encounter ? monsterLinesFromEncounter(encounter.monsters) : "4 Goblin | xp 50 | role skirmisher",
+    hazards: arrayLines(encounter?.hazards),
+    treasureNotes: encounter?.treasureNotes ?? "",
+    tactics: encounter?.tactics ?? "",
+    hooks: arrayLines(encounter?.hooks),
+    notes: encounter?.notes ?? ""
+  });
+
+  function updateField(key: keyof typeof form, value: string) {
+    setForm((current) => ({ ...current, [key]: value }));
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await onSubmit({
+      title: form.title.trim(),
+      description: form.description.trim() || null,
+      environment: form.environment.trim() || null,
+      objective: form.objective.trim() || null,
+      difficultyTarget: form.difficultyTarget,
+      difficulty: form.difficultyTarget,
+      status: form.status as EncounterPlan["status"],
+      monsters: parseEncounterMonsterLines(form.monsters),
+      hazards: splitEncounterLines(form.hazards),
+      treasureNotes: form.treasureNotes.trim() || null,
+      tactics: form.tactics.trim() || null,
+      hooks: splitEncounterLines(form.hooks),
+      campaignHooks: splitEncounterLines(form.hooks),
+      notes: form.notes.trim() || null
+    });
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="mt-3 space-y-3 rounded-lg border border-moss/15 bg-parchment/45 p-3 shadow-sm">
+      <div className="grid grid-cols-2 gap-2">
+        <label className="col-span-2 text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+          Name
+          <input value={form.title} onChange={(event) => updateField("title", event.target.value)} className="mt-1 w-full rounded-md border border-moss/20 bg-white px-3 py-2 text-sm normal-case tracking-normal text-ink" required />
+        </label>
+        <label className="text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+          Difficulty
+          <select value={form.difficultyTarget} onChange={(event) => updateField("difficultyTarget", event.target.value)} className="mt-1 w-full rounded-md border border-moss/20 bg-white px-2 py-2 text-sm normal-case tracking-normal text-ink">
+            {["Easy", "Medium", "Hard", "Deadly"].map((difficulty) => <option key={difficulty} value={difficulty}>{difficulty}</option>)}
+          </select>
+        </label>
+        <label className="text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+          Status
+          <select value={form.status} onChange={(event) => updateField("status", event.target.value)} className="mt-1 w-full rounded-md border border-moss/20 bg-white px-2 py-2 text-sm normal-case tracking-normal text-ink">
+            <option value="planned">Planned</option>
+            <option value="active">Active</option>
+            <option value="completed">Completed</option>
+          </select>
+        </label>
+        <FormField label="Environment" value={form.environment} onChange={(value) => updateField("environment", value)} />
+        <FormField label="Objective" value={form.objective} onChange={(value) => updateField("objective", value)} />
+      </div>
+
+      <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+        Description
+        <textarea value={form.description} onChange={(event) => updateField("description", event.target.value)} rows={2} className="mt-1 w-full resize-none rounded-md border border-moss/20 bg-white px-3 py-2 text-sm normal-case tracking-normal text-ink" />
+      </label>
+      <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+        Monsters
+        <textarea value={form.monsters} onChange={(event) => updateField("monsters", event.target.value)} rows={4} className="mt-1 w-full resize-none rounded-md border border-moss/20 bg-white px-3 py-2 font-mono text-xs normal-case tracking-normal text-ink" />
+      </label>
+      <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+        Hazards
+        <textarea value={form.hazards} onChange={(event) => updateField("hazards", event.target.value)} rows={2} className="mt-1 w-full resize-none rounded-md border border-moss/20 bg-white px-3 py-2 text-sm normal-case tracking-normal text-ink" />
+      </label>
+      <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+        Tactics
+        <textarea value={form.tactics} onChange={(event) => updateField("tactics", event.target.value)} rows={3} className="mt-1 w-full resize-none rounded-md border border-moss/20 bg-white px-3 py-2 text-sm normal-case tracking-normal text-ink" />
+      </label>
+      <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+        Treasure
+        <textarea value={form.treasureNotes} onChange={(event) => updateField("treasureNotes", event.target.value)} rows={2} className="mt-1 w-full resize-none rounded-md border border-moss/20 bg-white px-3 py-2 text-sm normal-case tracking-normal text-ink" />
+      </label>
+      <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+        Hooks
+        <textarea value={form.hooks} onChange={(event) => updateField("hooks", event.target.value)} rows={2} className="mt-1 w-full resize-none rounded-md border border-moss/20 bg-white px-3 py-2 text-sm normal-case tracking-normal text-ink" />
+      </label>
+      <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+        Notes
+        <textarea value={form.notes} onChange={(event) => updateField("notes", event.target.value)} rows={2} className="mt-1 w-full resize-none rounded-md border border-moss/20 bg-white px-3 py-2 text-sm normal-case tracking-normal text-ink" />
+      </label>
+      <div className="flex justify-end gap-2">
+        <button type="button" onClick={onCancel} disabled={isSaving} className="rounded-md border border-moss/20 px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-moss disabled:cursor-not-allowed disabled:opacity-50">
+          Cancel
+        </button>
+        <button type="submit" disabled={isSaving || !form.title.trim()} className="rounded-md bg-copper px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-white disabled:cursor-not-allowed disabled:opacity-50">
+          {isSaving ? "Saving" : encounter ? "Update" : "Save"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function EncounterDifficultySummary({ estimate }: { estimate: EncounterPlan["difficultyEstimate"] }) {
+  const normalized = normalizedDifficultyEstimate(estimate);
+  return (
+    <div className="mt-2 rounded-md bg-parchment/70 px-3 py-2 text-xs leading-5 text-moss">
+      <p className="font-semibold text-ink">
+        {normalized.totalMonsterXp} XP · x{formatMultiplier(normalized.multiplier)} · {normalized.adjustedXp} adjusted XP
+      </p>
+      {normalized.warnings.length > 0 && (
+        <p className="mt-1 font-semibold text-ember">{normalized.warnings.slice(0, 2).join(" ")}</p>
+      )}
+    </div>
+  );
+}
+
+function formatMultiplier(value: number) {
+  return Number.isInteger(value) ? value.toFixed(0) : value.toFixed(1);
+}
+
+function normalizedDifficultyEstimate(value: unknown): EncounterPlan["difficultyEstimate"] {
+  const estimate = object(value);
+  return {
+    totalMonsterXp: numericValue(estimate.totalMonsterXp ?? estimate.TotalMonsterXp, 0),
+    monsterCount: numericValue(estimate.monsterCount ?? estimate.MonsterCount, 0),
+    multiplier: numericValue(estimate.multiplier ?? estimate.Multiplier, 1),
+    adjustedXp: numericValue(estimate.adjustedXp ?? estimate.AdjustedXp, 0),
+    partyThresholds: object(estimate.partyThresholds ?? estimate.PartyThresholds) as Record<string, number>,
+    difficulty: text(estimate.difficulty ?? estimate.Difficulty) || "Unknown",
+    warnings: formatEncounterListItems(estimate.warnings ?? estimate.Warnings),
+    isComplete: Boolean(estimate.isComplete ?? estimate.IsComplete),
+    explanation: text(estimate.explanation ?? estimate.Explanation)
+  };
+}
+
+function monsterLinesFromEncounter(monsters: unknown) {
+  if (!Array.isArray(monsters)) {
+    return "";
+  }
+  return monsters.map((monster) => {
+    const item = object(monster);
+    const count = numericValue(item.count, 1);
+    const name = text(item.name) || "Monster";
+    const parts = [`${count} ${name}`];
+    if (text(item.xp)) parts.push(`xp ${text(item.xp)}`);
+    if (text(item.cr)) parts.push(`cr ${text(item.cr)}`);
+    if (text(item.role)) parts.push(`role ${text(item.role)}`);
+    if (text(item.hpMax ?? item.hp)) parts.push(`hp ${text(item.hpMax ?? item.hp)}`);
+    if (text(item.armorClass ?? item.ac)) parts.push(`ac ${text(item.armorClass ?? item.ac)}`);
+    return parts.join(" | ");
+  }).join("\n");
+}
+
+function numericValue(value: unknown, fallback: number) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
+}
+
+function parseEncounterMonsterLines(value: string): Record<string, unknown>[] {
+  return splitEncounterLines(value).map((line) => {
+    const [namePart, ...detailParts] = line.split("|").map((part) => part.trim()).filter(Boolean);
+    const match = namePart.match(/^(?:(\d+)\s+)?(.+)$/);
+    const monster: Record<string, unknown> = {
+      count: match?.[1] ? Number(match[1]) : 1,
+      name: match?.[2]?.trim() || namePart
+    };
+    for (const part of detailParts) {
+      const token = part.match(/^(xp|cr|role|hp|ac)\s*[:=]?\s*(.+)$/i);
+      if (!token) continue;
+      const key = token[1].toLowerCase();
+      const raw = token[2].trim();
+      if (key === "xp") monster.xp = Number(raw) || 0;
+      if (key === "cr") monster.cr = raw;
+      if (key === "role") monster.role = raw;
+      if (key === "hp") {
+        monster.hpMax = Number(raw) || null;
+        monster.hpCurrent = Number(raw) || null;
+      }
+      if (key === "ac") monster.armorClass = Number(raw) || null;
+    }
+    return monster;
+  });
+}
+
+function splitEncounterLines(value: string): string[] {
+  return value.split(/\r?\n|;/).map((item) => item.trim()).filter(Boolean);
+}
+
+function arrayLines(value: unknown) {
+  if (!Array.isArray(value)) {
+    return "";
+  }
+  return value.map((item) => typeof item === "string" ? item : formatEncounterValue(item)).filter(Boolean).join("\n");
 }
 
 function SavedEncountersSection({

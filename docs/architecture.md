@@ -30,6 +30,7 @@ Next.js Frontend
   command center UI
   SRD rules search panel
   dense Party Snapshot panel for table-facing PC facts
+  compact Encounter Builder for planned and active combat prep
   campaign create, edit, archive, and restore controls
   Campaign Knowledge upload and template UI
   session notes workflow
@@ -39,7 +40,7 @@ Next.js Frontend
 
 ASP.NET Core API
   public HTTP boundary for the browser
-  campaign, party snapshot, session, memory, and document endpoints
+  campaign, party snapshot, encounter planning, session, memory, and document endpoints
   rules search and local/admin ingestion proxy endpoints
   prompt suggestion, recap, and image-generation proxy endpoints
   campaign archive filtering and restore flow
@@ -64,7 +65,7 @@ FastAPI AI Worker
 PostgreSQL + pgvector
   campaign source of truth
   client-owned party member snapshots
-  relational memory tables
+  relational memory, encounter planning, and combat tables
   versioned global rules sources, documents, and chunks
   knowledge documents and vector chunks
   conversation and tool-call audit trail
@@ -81,6 +82,8 @@ PostgreSQL + pgvector
 7. The worker returns an answer, citations, tool calls, structured output, and suggested actions.
 8. The API stores the assistant message and tool-call traces. Saved encounters also create campaign-memory documents for later retrieval.
 9. The frontend renders normal text, citations, tool cards, and structured cards.
+
+Encounter planning is a neighboring workflow rather than a VTT. The browser saves per-campaign, per-client encounter plans with environment, objective, target difficulty, lineup, hazards, treasure, tactics, hooks, notes, status, and a deterministic 5e difficulty estimate. Starting an encounter explicitly creates an active combat, snapshots current party members into combatants, expands the monster lineup into combatants, and links the combat back to the encounter.
 
 Prompt suggestions, campaign recaps, and structured-card image generation use neighboring worker endpoints. They still flow through the API so the browser keeps one product boundary and the worker remains the only model-facing service.
 
@@ -117,3 +120,4 @@ This split is useful for a portfolio project because it demonstrates a realistic
 - `knowledge_documents` and `knowledge_chunks` store campaign uploads, homebrew, and memory RAG content.
 - `ai_conversations`, `ai_messages`, and `ai_tool_calls` preserve AI interactions.
 - `npcs`, `quests`, `locations`, `encounters`, `hooks`, and `memory_events` turn session notes and structured outputs into reusable campaign memory.
+- `encounters` also stores Encounter Builder plans. Structured encounter saves continue to create campaign-memory documents tagged with `memoryType: "encounter"`, while planner rows can be started as combat through `combats` and `combatants`.

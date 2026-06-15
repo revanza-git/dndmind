@@ -221,10 +221,28 @@ CREATE TABLE encounters (
   client_owner_id text NOT NULL DEFAULT 'dndmind-demo-client',
   session_id uuid NULL REFERENCES sessions(id) ON DELETE SET NULL,
   title text NOT NULL,
+  description text NULL,
+  environment text NULL,
+  objective text NULL,
+  difficulty_target text NULL,
+  status text NOT NULL DEFAULT 'planned',
   summary text NULL,
   outcome text NULL,
+  notes text NULL,
+  monsters jsonb NOT NULL DEFAULT '[]'::jsonb,
+  hazards jsonb NOT NULL DEFAULT '[]'::jsonb,
+  treasure_notes text NULL,
+  tactics text NULL,
+  hooks jsonb NOT NULL DEFAULT '[]'::jsonb,
+  difficulty_estimate jsonb NOT NULL DEFAULT '{}'::jsonb,
   metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
   created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  archived_at timestamptz NULL,
+  CONSTRAINT encounters_status_check CHECK (status IN ('planned', 'active', 'completed')),
+  CONSTRAINT encounters_monsters_array_check CHECK (jsonb_typeof(monsters) = 'array'),
+  CONSTRAINT encounters_hazards_array_check CHECK (jsonb_typeof(hazards) = 'array'),
+  CONSTRAINT encounters_hooks_array_check CHECK (jsonb_typeof(hooks) = 'array'),
   CONSTRAINT encounters_campaign_client_owner_title_key UNIQUE (campaign_id, client_owner_id, title)
 );
 
@@ -266,6 +284,9 @@ CREATE TABLE combatants (
   CONSTRAINT combatants_type_check CHECK (combatant_type IN ('pc', 'npc', 'monster')),
   CONSTRAINT combatants_conditions_array_check CHECK (jsonb_typeof(conditions) = 'array')
 );
+
+ALTER TABLE encounters
+ADD COLUMN active_combat_id uuid NULL REFERENCES combats(id) ON DELETE SET NULL;
 
 CREATE TABLE memory_events (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -326,6 +347,7 @@ CREATE INDEX idx_npcs_campaign_id ON npcs(campaign_id);
 CREATE INDEX idx_quests_campaign_id ON quests(campaign_id);
 CREATE INDEX idx_locations_campaign_id ON locations(campaign_id);
 CREATE INDEX idx_encounters_campaign_id ON encounters(campaign_id);
+CREATE INDEX idx_encounters_campaign_client_owner_status ON encounters(campaign_id, client_owner_id, status, archived_at);
 CREATE INDEX idx_combats_campaign_client_owner ON combats(campaign_id, client_owner_id, session_id, ended_at);
 CREATE UNIQUE INDEX idx_combats_one_active_per_scope
   ON combats (campaign_id, client_owner_id, COALESCE(session_id, '00000000-0000-0000-0000-000000000000'::uuid))
@@ -376,6 +398,11 @@ EXECUTE FUNCTION set_updated_at();
 
 CREATE TRIGGER locations_updated_at
 BEFORE UPDATE ON locations
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+CREATE TRIGGER encounters_updated_at
+BEFORE UPDATE ON encounters
 FOR EACH ROW
 EXECUTE FUNCTION set_updated_at();
 

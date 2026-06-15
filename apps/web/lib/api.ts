@@ -144,6 +144,67 @@ export type CombatantInput = {
   sourceMetadata?: Record<string, unknown> | null;
 };
 
+export type EncounterStatus = "planned" | "active" | "completed";
+
+export type EncounterDifficultyEstimate = {
+  totalMonsterXp: number;
+  monsterCount: number;
+  multiplier: number;
+  adjustedXp: number;
+  partyThresholds: Record<string, number>;
+  difficulty: string;
+  warnings: string[];
+  isComplete: boolean;
+  explanation: string;
+};
+
+export type EncounterPlan = {
+  id: string;
+  campaignId: string;
+  sessionId: string | null;
+  title: string;
+  description: string | null;
+  environment: string | null;
+  objective: string | null;
+  difficultyTarget: string | null;
+  status: EncounterStatus;
+  summary: string | null;
+  outcome: string | null;
+  notes: string | null;
+  monsters: Record<string, unknown>[];
+  hazards: unknown[];
+  treasureNotes: string | null;
+  tactics: string | null;
+  hooks: string[];
+  difficultyEstimate: EncounterDifficultyEstimate;
+  activeCombatId: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
+};
+
+export type EncounterPlanInput = {
+  title?: string;
+  name?: string;
+  description?: string | null;
+  environment?: string | null;
+  objective?: string | null;
+  difficultyTarget?: string | null;
+  difficulty?: string | null;
+  status?: EncounterStatus;
+  monsters?: Record<string, unknown>[];
+  hazards?: unknown[];
+  treasureNotes?: string | null;
+  tactics?: string | null;
+  notes?: string | null;
+  hooks?: string[];
+  campaignHooks?: string[];
+  rewards?: string[];
+  sessionId?: string | null;
+  metadata?: Record<string, unknown> | null;
+};
+
 export type Session = {
   id: string;
   campaignId: string;
@@ -737,6 +798,58 @@ export async function endCombat(combatId: string): Promise<Combat> {
   const response = await apiFetch(`/api/combats/${combatId}/end`, { method: "POST" });
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not end combat. Please try again."));
+  }
+  return response.json();
+}
+
+export async function getEncounters(campaignId: string): Promise<EncounterPlan[]> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/encounters`, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not load encounters. Please try again."));
+  }
+  return response.json();
+}
+
+export async function getEncounter(campaignId: string, encounterId: string): Promise<EncounterPlan> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/encounters/${encounterId}`, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not load that encounter. Please try again."));
+  }
+  return response.json();
+}
+
+export async function createEncounter(campaignId: string, input: EncounterPlanInput): Promise<{ id: string; encounter: EncounterPlan; memoryDocumentId: string }> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/encounters`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not save that encounter. Please try again."));
+  }
+  return response.json();
+}
+
+export async function updateEncounter(campaignId: string, encounterId: string, input: EncounterPlanInput): Promise<{ id: string; encounter: EncounterPlan; memoryDocumentId: string }> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/encounters/${encounterId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not update that encounter. Please try again."));
+  }
+  return response.json();
+}
+
+export async function startEncounterCombat(campaignId: string, encounterId: string, input: { sessionId?: string | null; includeParty?: boolean } = {}): Promise<Combat> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/encounters/${encounterId}/start-combat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessionId: input.sessionId ?? null, includeParty: input.includeParty ?? true })
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not start combat from that encounter. Please try again."));
   }
   return response.json();
 }

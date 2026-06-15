@@ -876,7 +876,7 @@ app.MapGet("/api/campaigns/{campaignId:guid}/memory", async (Guid campaignId, Np
         """, campaignId, clientOwnerId, ReadLocation);
     var encounters = await LoadMemoryRows<EncounterDto>(db, """
         SELECT id, campaign_id, session_id, title, summary, outcome, metadata, created_at
-        FROM encounters WHERE campaign_id = @campaignId AND client_owner_id = @clientOwnerId ORDER BY created_at DESC, title
+        FROM encounters WHERE campaign_id = @campaignId AND client_owner_id = @clientOwnerId AND archived_at IS NULL ORDER BY created_at DESC, title
         """, campaignId, clientOwnerId, ReadEncounter);
     var events = await LoadMemoryRows<MemoryEventDto>(db, """
         SELECT id, campaign_id, session_id, event_type, title, description, metadata, created_at
@@ -1450,6 +1450,35 @@ app.MapDelete("/api/campaigns/{campaignId:guid}/hooks/{hookId:guid}", async (Gui
     return deleted > 0 ? Results.NoContent() : Results.NotFound(new { error = "Hook not found." });
 });
 
+app.MapGet("/api/campaigns/{campaignId:guid}/encounters", async (Guid campaignId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    if (await LoadCampaign(campaignId, db) is null)
+    {
+        return Results.NotFound(new { error = "Campaign not found." });
+    }
+
+    return Results.Ok(await LoadEncounterPlans(campaignId, clientOwnerId, db));
+});
+
+app.MapGet("/api/campaigns/{campaignId:guid}/encounters/{encounterId:guid}", async (Guid campaignId, Guid encounterId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    if (await LoadCampaign(campaignId, db) is null)
+    {
+        return Results.NotFound(new { error = "Campaign not found." });
+    }
+
+    var encounter = await LoadEncounterPlan(encounterId, campaignId, clientOwnerId, db);
+    return encounter is null ? Results.NotFound(new { error = "Encounter not found." }) : Results.Ok(encounter);
+});
+
 app.MapPost("/api/campaigns/{campaignId:guid}/encounters", async (Guid campaignId, SaveEncounterRequest request, NpgsqlDataSource db, ICurrentClientService currentClient, IHttpClientFactory httpClientFactory) =>
 {
     if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
@@ -1457,9 +1486,10 @@ app.MapPost("/api/campaigns/{campaignId:guid}/encounters", async (Guid campaignI
         return Results.BadRequest(new { error = clientError });
     }
 
-    if (string.IsNullOrWhiteSpace(request.Title))
+    var title = EncounterTitle(request);
+    if (string.IsNullOrWhiteSpace(title))
     {
-        return Results.BadRequest(new { error = "Encounter title is required." });
+        return Results.BadRequest(new { error = "Encounter name is required." });
     }
     if (await LoadCampaign(campaignId, db) is null)
     {
@@ -1474,47 +1504,154 @@ app.MapPost("/api/campaigns/{campaignId:guid}/encounters", async (Guid campaignI
         }
     }
 
+    var status = NormalizeEncounterStatus(request.Status) ?? "planned";
+    var monstersJson = EncounterMonsterJson(request);
+    var hazardsJson = JsonArrayFromElements(request.Hazards);
+    var hooksJson = EncounterHooksJson(request);
+    var party = await LoadParty(campaignId, clientOwnerId, db);
+    var difficultyEstimate = BuildEncounterDifficultyEstimate(party, request.Monsters);
+    var metadata = BuildEncounterMetadata(clientOwnerId, request, difficultyEstimate);
+
     const string sql = """
-        INSERT INTO encounters (campaign_id, client_owner_id, session_id, title, summary, outcome, metadata)
-        VALUES (@campaignId, @clientOwnerId, @sessionId, @title, @summary, NULL, @metadata)
+        INSERT INTO encounters
+          (campaign_id, client_owner_id, session_id, title, description, environment, objective, difficulty_target,
+           status, summary, outcome, notes, monsters, hazards, treasure_notes, tactics, hooks, difficulty_estimate, metadata)
+        VALUES
+          (@campaignId, @clientOwnerId, @sessionId, @title, @description, @environment, @objective, @difficultyTarget,
+           @status, @summary, NULL, @notes, @monsters, @hazards, @treasureNotes, @tactics, @hooks, @difficultyEstimate, @metadata)
         ON CONFLICT (campaign_id, client_owner_id, title) DO UPDATE
         SET session_id = EXCLUDED.session_id,
+            description = COALESCE(EXCLUDED.description, encounters.description),
+            environment = COALESCE(EXCLUDED.environment, encounters.environment),
+            objective = COALESCE(EXCLUDED.objective, encounters.objective),
+            difficulty_target = COALESCE(EXCLUDED.difficulty_target, encounters.difficulty_target),
+            status = EXCLUDED.status,
             summary = COALESCE(EXCLUDED.summary, encounters.summary),
-            metadata = encounters.metadata || EXCLUDED.metadata
-        RETURNING id, campaign_id, session_id, title, summary, outcome, metadata, created_at
+            notes = COALESCE(EXCLUDED.notes, encounters.notes),
+            monsters = EXCLUDED.monsters,
+            hazards = EXCLUDED.hazards,
+            treasure_notes = COALESCE(EXCLUDED.treasure_notes, encounters.treasure_notes),
+            tactics = COALESCE(EXCLUDED.tactics, encounters.tactics),
+            hooks = EXCLUDED.hooks,
+            difficulty_estimate = EXCLUDED.difficulty_estimate,
+            archived_at = NULL,
+            metadata = encounters.metadata || EXCLUDED.metadata,
+            updated_at = now()
+        RETURNING id, campaign_id, session_id, title, description, environment, objective, difficulty_target, status,
+                  summary, outcome, notes, monsters, hazards, treasure_notes, tactics, hooks, difficulty_estimate,
+                  active_combat_id, metadata, created_at, updated_at, archived_at
         """;
 
     await using var cmd = db.CreateCommand(sql);
     cmd.Parameters.AddWithValue("campaignId", campaignId);
     cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
     cmd.Parameters.AddWithValue("sessionId", (object?)request.SessionId ?? DBNull.Value);
-    cmd.Parameters.AddWithValue("title", request.Title.Trim());
-    cmd.Parameters.AddWithValue("summary", (object?)request.Tactics?.Trim() ?? DBNull.Value);
-    cmd.Parameters.Add(new NpgsqlParameter("metadata", NpgsqlDbType.Jsonb)
-    {
-        Value = JsonSerializer.Serialize(BuildStructuredMetadata(
-            clientOwnerId,
-            new Dictionary<string, object?>
-            {
-                ["Difficulty"] = request.Difficulty,
-                ["Environment"] = request.Environment,
-                ["Monsters"] = request.Monsters,
-                ["ScalingOptions"] = request.ScalingOptions,
-                ["Rewards"] = request.Rewards,
-                ["CampaignHooks"] = request.CampaignHooks
-            },
-            request.Image,
-            "encounter"))
-    });
+    cmd.Parameters.AddWithValue("title", title);
+    AddEncounterPlanParameters(cmd, request, status, monstersJson, hazardsJson, hooksJson, difficultyEstimate, metadata);
 
-    EncounterDto encounter;
+    EncounterPlanDto encounter;
     await using (var reader = await cmd.ExecuteReaderAsync())
     {
         await reader.ReadAsync();
-        encounter = ReadEncounter(reader);
+        encounter = ReadEncounterPlan(reader);
     }
 
-    var document = await CreateEncounterMemoryDocument(encounter, request, clientOwnerId, db);
+    var document = await CreateEncounterMemoryDocument(ToMemoryEncounter(encounter), request, clientOwnerId, db);
+    var client = httpClientFactory.CreateClient("ai-worker");
+    var ingestResponse = await client.PostAsJsonAsync("/ai/ingest-document", new AiWorkerIngestDocumentRequest(
+        document.Id,
+        document.CampaignId,
+        document.SourceType,
+        document.Title,
+        document.Content ?? string.Empty,
+        document.Metadata,
+        clientOwnerId));
+
+    if (!ingestResponse.IsSuccessStatusCode)
+    {
+        var error = await ingestResponse.Content.ReadAsStringAsync();
+        return Results.Problem(FriendlyWorkerError("AI encounter memory ingestion failed", error), statusCode: 502);
+    }
+
+    return Results.Ok(new { id = encounter.Id, encounter, memoryDocumentId = document.Id });
+});
+
+app.MapPut("/api/campaigns/{campaignId:guid}/encounters/{encounterId:guid}", async (Guid campaignId, Guid encounterId, SaveEncounterRequest request, NpgsqlDataSource db, ICurrentClientService currentClient, IHttpClientFactory httpClientFactory) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+
+    var title = EncounterTitle(request);
+    if (string.IsNullOrWhiteSpace(title))
+    {
+        return Results.BadRequest(new { error = "Encounter name is required." });
+    }
+    if (await LoadCampaign(campaignId, db) is null)
+    {
+        return Results.NotFound(new { error = "Campaign not found." });
+    }
+    if (request.SessionId is Guid sessionId && !await SessionBelongsToCampaignClient(sessionId, campaignId, clientOwnerId, db))
+    {
+        return Results.BadRequest(new { error = "sessionId must belong to this campaign and client." });
+    }
+
+    var status = NormalizeEncounterStatus(request.Status) ?? "planned";
+    var monstersJson = EncounterMonsterJson(request);
+    var hazardsJson = JsonArrayFromElements(request.Hazards);
+    var hooksJson = EncounterHooksJson(request);
+    var party = await LoadParty(campaignId, clientOwnerId, db);
+    var difficultyEstimate = BuildEncounterDifficultyEstimate(party, request.Monsters);
+    var metadata = BuildEncounterMetadata(clientOwnerId, request, difficultyEstimate);
+
+    const string sql = """
+        UPDATE encounters
+        SET session_id = @sessionId,
+            title = @title,
+            description = @description,
+            environment = @environment,
+            objective = @objective,
+            difficulty_target = @difficultyTarget,
+            status = @status,
+            summary = @summary,
+            notes = @notes,
+            monsters = @monsters,
+            hazards = @hazards,
+            treasure_notes = @treasureNotes,
+            tactics = @tactics,
+            hooks = @hooks,
+            difficulty_estimate = @difficultyEstimate,
+            metadata = metadata || @metadata,
+            updated_at = now()
+        WHERE id = @encounterId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+          AND archived_at IS NULL
+        RETURNING id, campaign_id, session_id, title, description, environment, objective, difficulty_target, status,
+                  summary, outcome, notes, monsters, hazards, treasure_notes, tactics, hooks, difficulty_estimate,
+                  active_combat_id, metadata, created_at, updated_at, archived_at
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("encounterId", encounterId);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    cmd.Parameters.AddWithValue("sessionId", (object?)request.SessionId ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("title", title);
+    AddEncounterPlanParameters(cmd, request, status, monstersJson, hazardsJson, hooksJson, difficultyEstimate, metadata);
+
+    EncounterPlanDto encounter;
+    await using (var reader = await cmd.ExecuteReaderAsync())
+    {
+        if (!await reader.ReadAsync())
+        {
+            return Results.NotFound(new { error = "Encounter not found." });
+        }
+        encounter = ReadEncounterPlan(reader);
+    }
+
+    var document = await CreateEncounterMemoryDocument(ToMemoryEncounter(encounter), request, clientOwnerId, db);
     var client = httpClientFactory.CreateClient("ai-worker");
     var ingestResponse = await client.PostAsJsonAsync("/ai/ingest-document", new AiWorkerIngestDocumentRequest(
         document.Id,
@@ -1606,6 +1743,48 @@ app.MapDelete("/api/campaigns/{campaignId:guid}/encounters/{encounterId:guid}", 
 
     await transaction.CommitAsync();
     return Results.NoContent();
+});
+
+app.MapPost("/api/campaigns/{campaignId:guid}/encounters/{encounterId:guid}/start-combat", async (Guid campaignId, Guid encounterId, StartEncounterCombatRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    if (await LoadCampaign(campaignId, db) is null)
+    {
+        return Results.NotFound(new { error = "Campaign not found." });
+    }
+
+    var encounter = await LoadEncounterPlan(encounterId, campaignId, clientOwnerId, db);
+    if (encounter is null)
+    {
+        return Results.NotFound(new { error = "Encounter not found." });
+    }
+    if (encounter.Status == "completed")
+    {
+        return Results.BadRequest(new { error = "Completed encounters cannot be started again." });
+    }
+
+    var sessionId = request.SessionId ?? encounter.SessionId;
+    if (sessionId is Guid requestedSessionId && !await SessionBelongsToCampaignClient(requestedSessionId, campaignId, clientOwnerId, db))
+    {
+        return Results.BadRequest(new { error = "sessionId must belong to this campaign and client." });
+    }
+
+    var existing = await LoadActiveCombat(campaignId, sessionId, clientOwnerId, db);
+    if (existing is not null)
+    {
+        if (encounter.ActiveCombatId == existing.Id || MetadataText(existing.Metadata, "encounterId") == encounter.Id.ToString())
+        {
+            return Results.Ok(existing);
+        }
+        return Results.BadRequest(new { error = "End the current active combat before starting this encounter." });
+    }
+
+    List<PartyCharacterDto> party = request.IncludeParty == false ? [] : await LoadParty(campaignId, clientOwnerId, db);
+    var combat = await StartCombatFromEncounter(encounter, sessionId, party, clientOwnerId, db);
+    return Results.Ok(combat);
 });
 
 app.MapGet("/api/campaigns/{campaignId:guid}/combat/active", async (Guid campaignId, Guid? sessionId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
@@ -2459,10 +2638,24 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           client_owner_id text NOT NULL DEFAULT 'dndmind-demo-client',
           session_id uuid NULL REFERENCES sessions(id) ON DELETE SET NULL,
           title text NOT NULL,
+          description text NULL,
+          environment text NULL,
+          objective text NULL,
+          difficulty_target text NULL,
+          status text NOT NULL DEFAULT 'planned',
           summary text NULL,
           outcome text NULL,
+          notes text NULL,
+          monsters jsonb NOT NULL DEFAULT '[]'::jsonb,
+          hazards jsonb NOT NULL DEFAULT '[]'::jsonb,
+          treasure_notes text NULL,
+          tactics text NULL,
+          hooks jsonb NOT NULL DEFAULT '[]'::jsonb,
+          difficulty_estimate jsonb NOT NULL DEFAULT '{}'::jsonb,
           metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
           created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now(),
+          archived_at timestamptz NULL,
           CONSTRAINT encounters_campaign_client_owner_title_key UNIQUE (campaign_id, client_owner_id, title)
         );
 
@@ -2548,6 +2741,20 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         ALTER TABLE quests ADD COLUMN IF NOT EXISTS client_owner_id text;
         ALTER TABLE locations ADD COLUMN IF NOT EXISTS client_owner_id text;
         ALTER TABLE encounters ADD COLUMN IF NOT EXISTS client_owner_id text;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS description text NULL;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS environment text NULL;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS objective text NULL;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS difficulty_target text NULL;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'planned';
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS notes text NULL;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS monsters jsonb NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS hazards jsonb NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS treasure_notes text NULL;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS tactics text NULL;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS hooks jsonb NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS difficulty_estimate jsonb NOT NULL DEFAULT '{}'::jsonb;
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS archived_at timestamptz NULL;
         ALTER TABLE memory_events ADD COLUMN IF NOT EXISTS client_owner_id text;
         ALTER TABLE combats ADD COLUMN IF NOT EXISTS client_owner_id text;
         ALTER TABLE party_character_events ADD COLUMN IF NOT EXISTS client_owner_id text;
@@ -2568,11 +2775,18 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         ALTER TABLE combatants ADD COLUMN IF NOT EXISTS source_id uuid NULL;
         ALTER TABLE combatants ADD COLUMN IF NOT EXISTS source_metadata jsonb NOT NULL DEFAULT '{}'::jsonb;
         ALTER TABLE combatants ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+        ALTER TABLE encounters ADD COLUMN IF NOT EXISTS active_combat_id uuid NULL REFERENCES combats(id) ON DELETE SET NULL;
 
         UPDATE npcs SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE quests SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE locations SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE encounters SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
+        UPDATE encounters SET status = COALESCE(NULLIF(status, ''), 'planned') WHERE status IS NULL OR status = '';
+        UPDATE encounters SET tactics = COALESCE(tactics, summary) WHERE tactics IS NULL AND summary IS NOT NULL;
+        UPDATE encounters SET difficulty_target = COALESCE(difficulty_target, metadata->>'Difficulty', metadata->>'difficulty') WHERE difficulty_target IS NULL;
+        UPDATE encounters SET environment = COALESCE(environment, metadata->>'Environment', metadata->>'environment') WHERE environment IS NULL;
+        UPDATE encounters SET monsters = COALESCE(NULLIF(monsters, 'null'::jsonb), metadata->'Monsters', metadata->'monsters', '[]'::jsonb) WHERE monsters = '[]'::jsonb;
+        UPDATE encounters SET hooks = COALESCE(NULLIF(hooks, 'null'::jsonb), metadata->'CampaignHooks', metadata->'campaignHooks', '[]'::jsonb) WHERE hooks = '[]'::jsonb;
         UPDATE memory_events SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE combats SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE party_characters SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
@@ -2620,6 +2834,9 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
 
         CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_document_id
           ON knowledge_chunks(document_id);
+
+        CREATE INDEX IF NOT EXISTS idx_encounters_campaign_client_owner_status
+          ON encounters(campaign_id, client_owner_id, status, archived_at);
 
         CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_embedding_cosine
           ON knowledge_chunks USING ivfflat (embedding vector_cosine_ops)
@@ -2724,6 +2941,9 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           END IF;
           IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'locations_updated_at') THEN
             CREATE TRIGGER locations_updated_at BEFORE UPDATE ON locations FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'encounters_updated_at') THEN
+            CREATE TRIGGER encounters_updated_at BEFORE UPDATE ON encounters FOR EACH ROW EXECUTE FUNCTION set_updated_at();
           END IF;
           IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'combats_updated_at') THEN
             CREATE TRIGGER combats_updated_at BEFORE UPDATE ON combats FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -3357,6 +3577,343 @@ static string[] ReadJsonStringArray(string json)
     }
 }
 
+static string EncounterTitle(SaveEncounterRequest request) =>
+    CompactText(string.IsNullOrWhiteSpace(request.Name) ? request.Title : request.Name, 180);
+
+static string? NormalizeEncounterStatus(string? value)
+{
+    var normalized = string.IsNullOrWhiteSpace(value) ? null : value.Trim().ToLowerInvariant();
+    return normalized is "planned" or "active" or "completed" ? normalized : null;
+}
+
+static string EncounterMonsterJson(SaveEncounterRequest request) =>
+    JsonArrayFromElements(request.Monsters);
+
+static string EncounterHooksJson(SaveEncounterRequest request)
+{
+    var hooks = (request.Hooks is { Length: > 0 } ? request.Hooks : request.CampaignHooks) ?? [];
+    return JsonSerializer.Serialize(NormalizeStringArray(hooks));
+}
+
+static string JsonArrayFromElements(JsonElement[]? values)
+{
+    if (values is null || values.Length == 0)
+    {
+        return "[]";
+    }
+    return JsonSerializer.Serialize(values.Take(50).Select(value => value.Clone()).ToArray());
+}
+
+static void AddEncounterPlanParameters(
+    NpgsqlCommand cmd,
+    SaveEncounterRequest request,
+    string status,
+    string monstersJson,
+    string hazardsJson,
+    string hooksJson,
+    Dictionary<string, object?> difficultyEstimate,
+    Dictionary<string, object?> metadata)
+{
+    var tactics = CompactText(request.Tactics, 4000);
+    cmd.Parameters.AddWithValue("description", BlankToDbNull(request.Description));
+    cmd.Parameters.AddWithValue("environment", BlankToDbNull(request.Environment));
+    cmd.Parameters.AddWithValue("objective", BlankToDbNull(request.Objective));
+    cmd.Parameters.AddWithValue("difficultyTarget", BlankToDbNull(request.DifficultyTarget ?? request.Difficulty));
+    cmd.Parameters.AddWithValue("status", status);
+    cmd.Parameters.AddWithValue("summary", BlankToDbNull(request.Description ?? tactics));
+    cmd.Parameters.AddWithValue("notes", BlankToDbNull(request.Notes));
+    cmd.Parameters.Add(new NpgsqlParameter("monsters", NpgsqlDbType.Jsonb) { Value = monstersJson });
+    cmd.Parameters.Add(new NpgsqlParameter("hazards", NpgsqlDbType.Jsonb) { Value = hazardsJson });
+    cmd.Parameters.AddWithValue("treasureNotes", BlankToDbNull(request.TreasureNotes ?? CompactList(request.Rewards)));
+    cmd.Parameters.AddWithValue("tactics", BlankToDbNull(tactics));
+    cmd.Parameters.Add(new NpgsqlParameter("hooks", NpgsqlDbType.Jsonb) { Value = hooksJson });
+    cmd.Parameters.Add(new NpgsqlParameter("difficultyEstimate", NpgsqlDbType.Jsonb)
+    {
+        Value = JsonSerializer.Serialize(difficultyEstimate)
+    });
+    cmd.Parameters.Add(new NpgsqlParameter("metadata", NpgsqlDbType.Jsonb)
+    {
+        Value = JsonSerializer.Serialize(metadata)
+    });
+}
+
+static Dictionary<string, object?> BuildEncounterMetadata(
+    string clientOwnerId,
+    SaveEncounterRequest request,
+    Dictionary<string, object?> difficultyEstimate)
+{
+    var metadata = BuildStructuredMetadata(
+        clientOwnerId,
+        new Dictionary<string, object?>
+        {
+            ["Difficulty"] = request.DifficultyTarget ?? request.Difficulty,
+            ["Environment"] = request.Environment,
+            ["Objective"] = request.Objective,
+            ["Monsters"] = request.Monsters,
+            ["Hazards"] = request.Hazards,
+            ["ScalingOptions"] = request.ScalingOptions,
+            ["Rewards"] = request.Rewards,
+            ["CampaignHooks"] = request.CampaignHooks ?? request.Hooks,
+            ["Tactics"] = request.Tactics,
+            ["TreasureNotes"] = request.TreasureNotes,
+            ["DifficultyEstimate"] = difficultyEstimate
+        },
+        request.Image,
+        "encounter");
+
+    if (request.Metadata.HasValue && request.Metadata.Value.ValueKind == JsonValueKind.Object)
+    {
+        foreach (var property in request.Metadata.Value.EnumerateObject())
+        {
+            if (!metadata.ContainsKey(property.Name))
+            {
+                metadata[property.Name] = property.Value.Clone();
+            }
+        }
+    }
+
+    return metadata;
+}
+
+static Dictionary<string, object?> BuildEncounterDifficultyEstimate(IReadOnlyList<PartyCharacterDto> party, JsonElement[]? monsters)
+{
+    var warnings = new List<string>();
+    var thresholds = new Dictionary<string, int> { ["Easy"] = 0, ["Medium"] = 0, ["Hard"] = 0, ["Deadly"] = 0 };
+    if (party.Count == 0)
+    {
+        warnings.Add("No party members are saved, so party thresholds cannot be calculated.");
+    }
+
+    foreach (var member in party)
+    {
+        var levelThresholds = EncounterThresholdsForLevel(member.Level);
+        foreach (var key in thresholds.Keys.ToArray())
+        {
+            thresholds[key] += levelThresholds[key];
+        }
+    }
+
+    var monsterCount = 0;
+    var totalMonsterXp = 0;
+    if (monsters is null || monsters.Length == 0)
+    {
+        warnings.Add("No monsters are listed yet, so monster XP cannot be calculated.");
+    }
+    else
+    {
+        foreach (var monster in monsters)
+        {
+            var count = Math.Clamp(JsonInt(monster, ["count", "quantity"], 1) ?? 1, 1, 50);
+            monsterCount += count;
+            var xp = JsonInt(monster, ["xp", "experience"], null) ?? XpFromCr(JsonText(monster, ["cr", "challengeRating", "challenge"]));
+            var name = JsonText(monster, ["name", "title", "creature"]) ?? "monster";
+            xp ??= KnownMonsterXp(name);
+            if (xp is int knownXp && knownXp > 0)
+            {
+                totalMonsterXp += count * knownXp;
+            }
+            else
+            {
+                warnings.Add($"{name} is missing SRD XP/CR data.");
+            }
+        }
+    }
+
+    var multiplier = MonsterMultiplier(monsterCount);
+    var adjustedXp = (int)Math.Round(totalMonsterXp * multiplier, MidpointRounding.AwayFromZero);
+    var difficulty = "Unknown";
+    if (party.Count > 0 && totalMonsterXp > 0)
+    {
+        difficulty = "Trivial";
+        foreach (var label in new[] { "Easy", "Medium", "Hard", "Deadly" })
+        {
+            if (adjustedXp >= thresholds[label])
+            {
+                difficulty = label;
+            }
+        }
+    }
+
+    return new Dictionary<string, object?>
+    {
+        ["totalMonsterXp"] = totalMonsterXp,
+        ["monsterCount"] = monsterCount,
+        ["multiplier"] = multiplier,
+        ["adjustedXp"] = adjustedXp,
+        ["partyThresholds"] = thresholds,
+        ["difficulty"] = difficulty,
+        ["warnings"] = warnings,
+        ["isComplete"] = warnings.Count == 0,
+        ["explanation"] = party.Count > 0 && totalMonsterXp > 0
+            ? $"{monsterCount} monster(s) worth {totalMonsterXp} XP use a x{multiplier:g} multiplier, for {adjustedXp} adjusted XP."
+            : "Encounter difficulty is partial until saved party levels and monster XP/CR data are available."
+    };
+}
+
+static Dictionary<string, int> EncounterThresholdsForLevel(int level)
+{
+    var normalized = Math.Clamp(level, 1, 20);
+    return normalized switch
+    {
+        1 => new() { ["Easy"] = 25, ["Medium"] = 50, ["Hard"] = 75, ["Deadly"] = 100 },
+        2 => new() { ["Easy"] = 50, ["Medium"] = 100, ["Hard"] = 150, ["Deadly"] = 200 },
+        3 => new() { ["Easy"] = 75, ["Medium"] = 150, ["Hard"] = 225, ["Deadly"] = 400 },
+        4 => new() { ["Easy"] = 125, ["Medium"] = 250, ["Hard"] = 375, ["Deadly"] = 500 },
+        5 => new() { ["Easy"] = 250, ["Medium"] = 500, ["Hard"] = 750, ["Deadly"] = 1100 },
+        6 => new() { ["Easy"] = 300, ["Medium"] = 600, ["Hard"] = 900, ["Deadly"] = 1400 },
+        7 => new() { ["Easy"] = 350, ["Medium"] = 750, ["Hard"] = 1100, ["Deadly"] = 1700 },
+        8 => new() { ["Easy"] = 450, ["Medium"] = 900, ["Hard"] = 1400, ["Deadly"] = 2100 },
+        9 => new() { ["Easy"] = 550, ["Medium"] = 1100, ["Hard"] = 1600, ["Deadly"] = 2400 },
+        10 => new() { ["Easy"] = 600, ["Medium"] = 1200, ["Hard"] = 1900, ["Deadly"] = 2800 },
+        11 => new() { ["Easy"] = 800, ["Medium"] = 1600, ["Hard"] = 2400, ["Deadly"] = 3600 },
+        12 => new() { ["Easy"] = 1000, ["Medium"] = 2000, ["Hard"] = 3000, ["Deadly"] = 4500 },
+        13 => new() { ["Easy"] = 1100, ["Medium"] = 2200, ["Hard"] = 3400, ["Deadly"] = 5100 },
+        14 => new() { ["Easy"] = 1250, ["Medium"] = 2500, ["Hard"] = 3800, ["Deadly"] = 5700 },
+        15 => new() { ["Easy"] = 1400, ["Medium"] = 2800, ["Hard"] = 4300, ["Deadly"] = 6400 },
+        16 => new() { ["Easy"] = 1600, ["Medium"] = 3200, ["Hard"] = 4800, ["Deadly"] = 7200 },
+        17 => new() { ["Easy"] = 2000, ["Medium"] = 3900, ["Hard"] = 5900, ["Deadly"] = 8800 },
+        18 => new() { ["Easy"] = 2100, ["Medium"] = 4200, ["Hard"] = 6300, ["Deadly"] = 9500 },
+        19 => new() { ["Easy"] = 2400, ["Medium"] = 4900, ["Hard"] = 7300, ["Deadly"] = 10900 },
+        _ => new() { ["Easy"] = 2800, ["Medium"] = 5700, ["Hard"] = 8500, ["Deadly"] = 12700 }
+    };
+}
+
+static double MonsterMultiplier(int monsterCount) =>
+    monsterCount <= 1 ? 1 :
+    monsterCount == 2 ? 1.5 :
+    monsterCount <= 6 ? 2 :
+    monsterCount <= 10 ? 2.5 :
+    monsterCount <= 14 ? 3 : 4;
+
+static int? XpFromCr(string? cr)
+{
+    if (string.IsNullOrWhiteSpace(cr))
+    {
+        return null;
+    }
+    return cr.Trim().ToUpperInvariant() switch
+    {
+        "0" => 10,
+        "1/8" => 25,
+        "1/4" => 50,
+        "1/2" => 100,
+        "1" => 200,
+        "2" => 450,
+        "3" => 700,
+        "4" => 1100,
+        "5" => 1800,
+        "6" => 2300,
+        "7" => 2900,
+        "8" => 3900,
+        "9" => 5000,
+        "10" => 5900,
+        "11" => 7200,
+        "12" => 8400,
+        "13" => 10000,
+        "14" => 11500,
+        "15" => 13000,
+        "16" => 15000,
+        "17" => 18000,
+        "18" => 20000,
+        "19" => 22000,
+        "20" => 25000,
+        "21" => 33000,
+        "22" => 41000,
+        "23" => 50000,
+        "24" => 62000,
+        "25" => 75000,
+        "26" => 90000,
+        "27" => 105000,
+        "28" => 120000,
+        "29" => 135000,
+        "30" => 155000,
+        _ => null
+    };
+}
+
+static int? KnownMonsterXp(string name)
+{
+    var lower = name.ToLowerInvariant();
+    var known = new (string Name, int Xp)[]
+    {
+        ("Cult Fanatic", 450),
+        ("Bandit Captain", 450),
+        ("Ogre", 450),
+        ("Bugbear", 200),
+        ("Hobgoblin", 100),
+        ("Gnoll", 100),
+        ("Orc", 100),
+        ("Thug", 100),
+        ("Scout", 100),
+        ("Goblin", 50),
+        ("Skeleton", 50),
+        ("Zombie", 50),
+        ("Wolf", 50),
+        ("Kobold", 25),
+        ("Cultist", 25),
+        ("Bandit", 25),
+        ("Guard", 25),
+        ("Dragon", 1800)
+    };
+    foreach (var (monsterName, xp) in known)
+    {
+        if (Regex.IsMatch(lower, $@"\b{Regex.Escape(monsterName.ToLowerInvariant())}s?\b"))
+        {
+            return xp;
+        }
+    }
+    return null;
+}
+
+static int? JsonInt(JsonElement element, string[] names, int? fallback)
+{
+    if (element.ValueKind != JsonValueKind.Object)
+    {
+        return fallback;
+    }
+    foreach (var name in names)
+    {
+        if (!element.TryGetProperty(name, out var property))
+        {
+            continue;
+        }
+        if (property.ValueKind == JsonValueKind.Number && property.TryGetInt32(out var value))
+        {
+            return value;
+        }
+        if (property.ValueKind == JsonValueKind.String && int.TryParse(property.GetString(), out var parsed))
+        {
+            return parsed;
+        }
+    }
+    return fallback;
+}
+
+static string? JsonText(JsonElement element, string[] names)
+{
+    if (element.ValueKind != JsonValueKind.Object)
+    {
+        return element.ValueKind == JsonValueKind.String ? element.GetString() : null;
+    }
+    foreach (var name in names)
+    {
+        if (element.TryGetProperty(name, out var property))
+        {
+            return property.ValueKind == JsonValueKind.String ? property.GetString() : property.ToString();
+        }
+    }
+    return null;
+}
+
+static string? MetadataText(JsonElement metadata, string key)
+{
+    if (metadata.ValueKind != JsonValueKind.Object || !metadata.TryGetProperty(key, out var value))
+    {
+        return null;
+    }
+    return value.ValueKind == JsonValueKind.String ? value.GetString() : value.ToString();
+}
+
 static void AddCombatantParameters(NpgsqlCommand cmd, CombatantWriteRequest request)
 {
     var combatantType = NormalizeCombatantType(request.CombatantType);
@@ -3473,6 +4030,174 @@ static async Task<CombatDto?> AdvanceCombatTurn(Guid combatId, string clientOwne
     return await LoadCombat(combatId, clientOwnerId, db);
 }
 
+static async Task<CombatDto> StartCombatFromEncounter(
+    EncounterPlanDto encounter,
+    Guid? sessionId,
+    IReadOnlyList<PartyCharacterDto> party,
+    string clientOwnerId,
+    NpgsqlDataSource db)
+{
+    await using var connection = await db.OpenConnectionAsync();
+    await using var transaction = await connection.BeginTransactionAsync();
+
+    Guid combatId;
+    await using (var combatCmd = new NpgsqlCommand("""
+        INSERT INTO combats (campaign_id, client_owner_id, session_id, name, metadata)
+        VALUES (@campaignId, @clientOwnerId, @sessionId, @name, @metadata)
+        RETURNING id
+        """, connection, transaction))
+    {
+        combatCmd.Parameters.AddWithValue("campaignId", encounter.CampaignId);
+        combatCmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+        combatCmd.Parameters.Add(new NpgsqlParameter("sessionId", NpgsqlDbType.Uuid) { Value = (object?)sessionId ?? DBNull.Value });
+        combatCmd.Parameters.AddWithValue("name", encounter.Title);
+        combatCmd.Parameters.Add(new NpgsqlParameter("metadata", NpgsqlDbType.Jsonb)
+        {
+            Value = JsonSerializer.Serialize(new
+            {
+                clientOwnerId,
+                source = "encounter_planner",
+                encounterId = encounter.Id,
+                difficultyTarget = encounter.DifficultyTarget,
+                difficultyEstimate = encounter.DifficultyEstimate
+            })
+        });
+        combatId = (Guid)(await combatCmd.ExecuteScalarAsync())!;
+    }
+
+    var turnOrder = 0;
+    foreach (var character in party)
+    {
+        await InsertEncounterCombatant(connection, transaction, combatId, turnOrder++, new EncounterCombatantSeed(
+            "pc",
+            character.Name,
+            null,
+            character.CurrentHp,
+            character.MaxHp,
+            character.TempHp,
+            character.ArmorClass,
+            character.Conditions,
+            false,
+            character.Notes,
+            "party_character",
+            character.Id,
+            new
+            {
+                source = "encounter_start",
+                encounterId = encounter.Id,
+                character.Level,
+                character.ClassSummary,
+                character.Ancestry,
+                snapshotCopiedAt = DateTimeOffset.UtcNow
+            }));
+    }
+
+    foreach (var monster in ExpandEncounterMonsters(encounter.Monsters, encounter.Id))
+    {
+        await InsertEncounterCombatant(connection, transaction, combatId, turnOrder++, monster);
+    }
+
+    await using (var updateCmd = new NpgsqlCommand("""
+        UPDATE encounters
+        SET status = 'active',
+            active_combat_id = @combatId,
+            updated_at = now()
+        WHERE id = @encounterId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+        """, connection, transaction))
+    {
+        updateCmd.Parameters.AddWithValue("combatId", combatId);
+        updateCmd.Parameters.AddWithValue("encounterId", encounter.Id);
+        updateCmd.Parameters.AddWithValue("campaignId", encounter.CampaignId);
+        updateCmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+        await updateCmd.ExecuteNonQueryAsync();
+    }
+
+    await transaction.CommitAsync();
+    return (await LoadCombat(combatId, clientOwnerId, db))!;
+}
+
+static async Task InsertEncounterCombatant(
+    NpgsqlConnection connection,
+    NpgsqlTransaction transaction,
+    Guid combatId,
+    int turnOrder,
+    EncounterCombatantSeed seed)
+{
+    await using var cmd = new NpgsqlCommand("""
+        INSERT INTO combatants
+          (combat_id, combatant_type, name, initiative, turn_order, hp_current, hp_max, temp_hp,
+           armor_class, conditions, concentrating, notes, source_type, source_id, source_metadata)
+        VALUES
+          (@combatId, @combatantType, @name, @initiative, @turnOrder, @hpCurrent, @hpMax, @tempHp,
+           @armorClass, @conditions, @concentrating, @notes, @sourceType, @sourceId, @sourceMetadata)
+        """, connection, transaction);
+    cmd.Parameters.AddWithValue("combatId", combatId);
+    cmd.Parameters.AddWithValue("combatantType", seed.CombatantType);
+    cmd.Parameters.AddWithValue("name", seed.Name);
+    cmd.Parameters.AddWithValue("initiative", (object?)seed.Initiative ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("turnOrder", turnOrder);
+    cmd.Parameters.AddWithValue("hpCurrent", (object?)seed.HpCurrent ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("hpMax", (object?)seed.HpMax ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("tempHp", (object?)seed.TempHp ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("armorClass", (object?)seed.ArmorClass ?? DBNull.Value);
+    cmd.Parameters.Add(new NpgsqlParameter("conditions", NpgsqlDbType.Jsonb) { Value = JsonSerializer.Serialize(seed.Conditions) });
+    cmd.Parameters.AddWithValue("concentrating", seed.Concentrating);
+    cmd.Parameters.AddWithValue("notes", BlankToDbNull(seed.Notes));
+    cmd.Parameters.AddWithValue("sourceType", (object?)seed.SourceType ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("sourceId", (object?)seed.SourceId ?? DBNull.Value);
+    cmd.Parameters.Add(new NpgsqlParameter("sourceMetadata", NpgsqlDbType.Jsonb)
+    {
+        Value = JsonSerializer.Serialize(seed.SourceMetadata)
+    });
+    await cmd.ExecuteNonQueryAsync();
+}
+
+static IReadOnlyList<EncounterCombatantSeed> ExpandEncounterMonsters(JsonElement monsters, Guid encounterId)
+{
+    if (monsters.ValueKind != JsonValueKind.Array)
+    {
+        return [];
+    }
+
+    var seeds = new List<EncounterCombatantSeed>();
+    foreach (var monster in monsters.EnumerateArray())
+    {
+        var name = JsonText(monster, ["name", "title", "creature"]) ?? "Monster";
+        var count = Math.Clamp(JsonInt(monster, ["count", "quantity"], 1) ?? 1, 1, 50);
+        var hpMax = JsonInt(monster, ["hpMax", "maxHp", "hitPoints", "hp"], null);
+        var hpCurrent = JsonInt(monster, ["hpCurrent", "currentHp"], hpMax);
+        var armorClass = JsonInt(monster, ["armorClass", "ac"], null);
+        var notes = JsonText(monster, ["role", "notes", "tactics"]);
+        for (var index = 1; index <= count; index++)
+        {
+            seeds.Add(new EncounterCombatantSeed(
+                "monster",
+                count == 1 ? name : $"{name} {index}",
+                null,
+                hpCurrent,
+                hpMax,
+                null,
+                armorClass,
+                [],
+                false,
+                notes,
+                "encounter",
+                encounterId,
+                new
+                {
+                    source = "encounter_start",
+                    encounterId,
+                    monster = monster.Clone(),
+                    quantityIndex = index,
+                    quantityTotal = count
+                }));
+        }
+    }
+    return seeds;
+}
+
 static async Task<CampaignMemoryDto> LoadCampaignMemory(Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
 {
     var npcs = await LoadMemoryRows<NpcDto>(db, """
@@ -3489,7 +4214,7 @@ static async Task<CampaignMemoryDto> LoadCampaignMemory(Guid campaignId, string 
         """, campaignId, clientOwnerId, ReadLocation);
     var encounters = await LoadMemoryRows<EncounterDto>(db, """
         SELECT id, campaign_id, session_id, title, summary, outcome, metadata, created_at
-        FROM encounters WHERE campaign_id = @campaignId AND client_owner_id = @clientOwnerId ORDER BY created_at DESC, title
+        FROM encounters WHERE campaign_id = @campaignId AND client_owner_id = @clientOwnerId AND archived_at IS NULL ORDER BY created_at DESC, title
         """, campaignId, clientOwnerId, ReadEncounter);
     var events = await LoadMemoryRows<MemoryEventDto>(db, """
         SELECT id, campaign_id, session_id, event_type, title, description, metadata, created_at
@@ -4356,17 +5081,22 @@ static string BuildMemoryDocumentContent(SessionDto session, SessionSummaryRespo
 static string BuildEncounterMemoryDocumentContent(EncounterDto encounter, SaveEncounterRequest request)
 {
     var monsters = CompactJsonArray(request.Monsters);
+    var hazards = CompactJsonArray(request.Hazards);
     var rewards = CompactList(request.Rewards);
-    var hooks = CompactList(request.CampaignHooks);
+    var hooks = CompactList(request.CampaignHooks is { Length: > 0 } ? request.CampaignHooks : request.Hooks);
     return string.Join("\n", new[]
     {
         $"# Encounter: {CompactText(encounter.Title, 120)}",
-        $"Difficulty: {CompactText(request.Difficulty, 60)}",
+        $"Difficulty: {CompactText(request.DifficultyTarget ?? request.Difficulty, 60)}",
         $"Environment: {CompactText(request.Environment, 120)}",
+        $"Objective: {CompactText(request.Objective, 180)}",
         $"Monsters: {monsters}",
+        $"Hazards: {hazards}",
         $"Tactics: {CompactText(encounter.Summary ?? request.Tactics, 700)}",
+        $"Treasure: {CompactText(request.TreasureNotes, 220)}",
         $"Rewards: {rewards}",
-        $"Campaign hooks: {hooks}"
+        $"Hooks: {hooks}",
+        $"Notes: {CompactText(request.Notes, 300)}"
     }.Where(line => !line.EndsWith(": ", StringComparison.Ordinal)));
 }
 
@@ -4475,6 +5205,91 @@ static EncounterDto ReadEncounter(NpgsqlDataReader reader) => new(
     reader.IsDBNull(5) ? null : reader.GetString(5),
     JsonDocument.Parse(reader.GetString(6)).RootElement.Clone(),
     reader.GetDateTime(7));
+
+static EncounterPlanDto ReadEncounterPlan(NpgsqlDataReader reader) => new(
+    reader.GetGuid(0),
+    reader.GetGuid(1),
+    reader.IsDBNull(2) ? null : reader.GetGuid(2),
+    reader.GetString(3),
+    reader.IsDBNull(4) ? null : reader.GetString(4),
+    reader.IsDBNull(5) ? null : reader.GetString(5),
+    reader.IsDBNull(6) ? null : reader.GetString(6),
+    reader.IsDBNull(7) ? null : reader.GetString(7),
+    reader.GetString(8),
+    reader.IsDBNull(9) ? null : reader.GetString(9),
+    reader.IsDBNull(10) ? null : reader.GetString(10),
+    reader.IsDBNull(11) ? null : reader.GetString(11),
+    JsonDocument.Parse(reader.GetString(12)).RootElement.Clone(),
+    JsonDocument.Parse(reader.GetString(13)).RootElement.Clone(),
+    reader.IsDBNull(14) ? null : reader.GetString(14),
+    reader.IsDBNull(15) ? null : reader.GetString(15),
+    JsonDocument.Parse(reader.GetString(16)).RootElement.Clone(),
+    JsonDocument.Parse(reader.GetString(17)).RootElement.Clone(),
+    reader.IsDBNull(18) ? null : reader.GetGuid(18),
+    JsonDocument.Parse(reader.GetString(19)).RootElement.Clone(),
+    reader.GetDateTime(20),
+    reader.GetDateTime(21),
+    reader.IsDBNull(22) ? null : reader.GetDateTime(22));
+
+static EncounterDto ToMemoryEncounter(EncounterPlanDto encounter) => new(
+    encounter.Id,
+    encounter.CampaignId,
+    encounter.SessionId,
+    encounter.Title,
+    encounter.Summary ?? encounter.Tactics,
+    encounter.Outcome,
+    encounter.Metadata,
+    encounter.CreatedAt);
+
+static async Task<List<EncounterPlanDto>> LoadEncounterPlans(Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
+{
+    const string sql = """
+        SELECT id, campaign_id, session_id, title, description, environment, objective, difficulty_target, status,
+               summary, outcome, notes, monsters, hazards, treasure_notes, tactics, hooks, difficulty_estimate,
+               active_combat_id, metadata, created_at, updated_at, archived_at
+        FROM encounters
+        WHERE campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+          AND archived_at IS NULL
+        ORDER BY
+          CASE status WHEN 'active' THEN 0 WHEN 'planned' THEN 1 ELSE 2 END,
+          updated_at DESC,
+          created_at DESC,
+          title
+        """;
+
+    var encounters = new List<EncounterPlanDto>();
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+        encounters.Add(ReadEncounterPlan(reader));
+    }
+    return encounters;
+}
+
+static async Task<EncounterPlanDto?> LoadEncounterPlan(Guid encounterId, Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
+{
+    const string sql = """
+        SELECT id, campaign_id, session_id, title, description, environment, objective, difficulty_target, status,
+               summary, outcome, notes, monsters, hazards, treasure_notes, tactics, hooks, difficulty_estimate,
+               active_combat_id, metadata, created_at, updated_at, archived_at
+        FROM encounters
+        WHERE id = @encounterId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+          AND archived_at IS NULL
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("encounterId", encounterId);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    return await reader.ReadAsync() ? ReadEncounterPlan(reader) : null;
+}
 
 static MemoryEventDto ReadMemoryEvent(NpgsqlDataReader reader) => new(
     reader.GetGuid(0), reader.GetGuid(1),
@@ -4912,6 +5727,31 @@ public record EncounterDto(
     JsonElement Metadata,
     DateTime CreatedAt);
 
+public record EncounterPlanDto(
+    Guid Id,
+    Guid CampaignId,
+    Guid? SessionId,
+    string Title,
+    string? Description,
+    string? Environment,
+    string? Objective,
+    string? DifficultyTarget,
+    string Status,
+    string? Summary,
+    string? Outcome,
+    string? Notes,
+    JsonElement Monsters,
+    JsonElement Hazards,
+    string? TreasureNotes,
+    string? Tactics,
+    JsonElement Hooks,
+    JsonElement DifficultyEstimate,
+    Guid? ActiveCombatId,
+    JsonElement Metadata,
+    DateTime CreatedAt,
+    DateTime UpdatedAt,
+    DateTime? ArchivedAt);
+
 public record CombatDto(
     Guid Id,
     Guid CampaignId,
@@ -5080,18 +5920,44 @@ public record UpdateHookRequest(
 public record ResolveHookRequest(string? Resolution);
 
 public record SaveEncounterRequest(
-    string Title,
+    string? Title,
+    string? Name,
+    string? Description,
     string? Difficulty,
+    string? DifficultyTarget,
     string? Environment,
+    string? Objective,
     JsonElement[]? Monsters,
     string? Tactics,
+    JsonElement[]? Hazards,
+    string? Notes,
+    string? TreasureNotes,
     JsonElement? ScalingOptions,
     string[]? Rewards,
     string[]? CampaignHooks,
+    string[]? Hooks,
+    string? Status,
     Guid? SessionId,
+    JsonElement? Metadata,
     SaveImageMetadata? Image);
 
 public record StartCombatRequest(Guid? SessionId, string? Name);
+public record StartEncounterCombatRequest(Guid? SessionId, bool? IncludeParty);
+
+public record EncounterCombatantSeed(
+    string CombatantType,
+    string Name,
+    int? Initiative,
+    int? HpCurrent,
+    int? HpMax,
+    int? TempHp,
+    int? ArmorClass,
+    string[] Conditions,
+    bool Concentrating,
+    string? Notes,
+    string? SourceType,
+    Guid? SourceId,
+    object SourceMetadata);
 
 public interface CombatantWriteRequest
 {

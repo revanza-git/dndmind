@@ -31,6 +31,22 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(result["adjustedXp"], 400)
         self.assertIn(result["difficulty"], {"Easy", "Medium", "Hard", "Deadly"})
 
+    def test_encounter_difficulty_uses_cr_and_warns_on_missing_xp(self):
+        result = calculate_encounter_difficulty(
+            {
+                "party": [{"name": "Aria", "level": 7}],
+                "monsters": [{"name": "Ogre", "count": 1, "cr": "2"}, {"name": "Mystery Shade", "count": 1}],
+            }
+        )
+        self.assertEqual(result["totalMonsterXp"], 450)
+        self.assertFalse(result["isComplete"])
+        self.assertIn("Mystery Shade is missing XP or CR.", result["warnings"])
+
+    def test_encounter_difficulty_returns_partial_without_party(self):
+        result = calculate_encounter_difficulty({"party": [], "monsters": [{"name": "Goblin", "count": 1, "xp": 50}]})
+        self.assertEqual(result["difficulty"], "Unknown")
+        self.assertIn("No party levels were provided.", result["warnings"])
+
     def test_registry_lookup(self):
         self.assertEqual(get_tool("rollDice").name, "rollDice")
 
