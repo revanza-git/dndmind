@@ -7,7 +7,7 @@ from psycopg.rows import dict_row
 
 from .citations import citation_from_row
 from .embeddings import embed_query, vector_literal
-from .rules import search_rules_corpus
+from .rules import search_rule_entities, search_rules_corpus
 
 
 def database_url() -> str:
@@ -15,7 +15,42 @@ def database_url() -> str:
 
 
 def search_rules(campaign_id: UUID | None, query: str, limit: int = 5) -> list[dict[str, Any]]:
-    return search_rules_corpus(query, limit)
+    bounded_limit = max(1, min(limit, 12))
+    try:
+        entities = [_entity_context_row(row) for row in search_rule_entities(query, min(4, bounded_limit))]
+    except psycopg.errors.UndefinedTable:
+        entities = []
+    chunks = search_rules_corpus(query, bounded_limit)
+    seen: set[str] = set()
+    merged: list[dict[str, Any]] = []
+    for row in entities + chunks:
+        key = f"{row.get('citation', {}).get('citationType')}:{row.get('chunk_id')}:{row.get('title')}"
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(row)
+        if len(merged) >= bounded_limit:
+            break
+    return merged
+
+
+def _entity_context_row(row: dict[str, Any]) -> dict[str, Any]:
+    citation = row["citation"]
+    return {
+        "chunk_id": row.get("source_chunk_id") or row["id"],
+        "document_id": row.get("document_id") or row["source_id"],
+        "source_type": "rules",
+        "category": row.get("entity_type"),
+        "heading": row.get("source_heading"),
+        "content": row.get("body") or row.get("summary") or "",
+        "token_count": None,
+        "title": row["name"],
+        "ruleset": row.get("ruleset"),
+        "version": row.get("version"),
+        "path": row.get("source_path"),
+        "score": row.get("score"),
+        "citation": citation,
+    }
 
 
 def search_homebrew(campaign_id: UUID | None, query: str, limit: int = 5) -> list[dict[str, Any]]:

@@ -283,7 +283,7 @@ def _should_search_rules(request: Any, intent: PromptIntent) -> bool:
     if "rules" in intent.detected:
         return True
     lower = str(getattr(request, "message", "") or "").lower()
-    if "combat" in intent.detected and any(term in lower for term in ["condition", "concentration", "action economy", "bonus action", "reaction"]):
+    if "combat" in intent.detected and any(term in lower for term in ["condition", "concentration", "death save", "action economy", "bonus action", "reaction", "opportunity attack", "cover", "advantage", "disadvantage", "movement"]):
         return True
     return selected_mode_intent(request.mode) == "rules" and not _strong_non_rules_task(intent)
 

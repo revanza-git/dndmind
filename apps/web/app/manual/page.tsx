@@ -45,9 +45,15 @@ const quickStart = [
   },
   {
     title: "Add campaign knowledge",
-    detail: "Upload or paste rules, lore, or notes, then click Add to Campaign.",
-    result: "Rules questions can return citations.",
+    detail: "Search SRD rules at the top, or upload and paste campaign lore, homebrew, and notes below.",
+    result: "Rules questions can return citations, and campaign notes become searchable.",
     area: "Campaign area"
+  },
+  {
+    title: "Track continuity",
+    detail: "Add major facts, rumors, theories, retcons, and unresolved hooks as proposed continuity.",
+    result: "Canon stays separate from ideas that are only possible or suspected.",
+    area: "Notes area"
   },
   {
     title: "Add session notes",
@@ -63,8 +69,8 @@ const quickStart = [
   },
   {
     title: "Save output",
-    detail: "Use suggested actions on character, NPC, quest, location, encounter, hook, or session cards.",
-    result: "Characters can join the party list. Other useful cards become campaign memory.",
+    detail: "Use suggested actions on character, NPC, quest, location, encounter, hook, session, or continuity cards.",
+    result: "Characters can join the party list. Other useful cards become campaign memory or proposed continuity.",
     area: "Chat workspace"
   },
   {
@@ -87,15 +93,15 @@ const firstRunSteps = [
 ];
 
 const layoutAreas = [
-  ["Campaign area", "Choose, create, edit, archive, or restore campaigns; open Campaign Knowledge; navigate app areas; and return to this manual. On phones, use the Campaign tab."],
+  ["Campaign area", "Choose, create, edit, archive, or restore campaigns; open Rules and Campaign Knowledge; navigate app areas; and return to this manual. On phones, use the Campaign tab."],
   ["Chat workspace", "Read the chat timeline, generated cards, citations, tool results, and save actions. On phones, use the Chat tab."],
-  ["Notes area", "Use saved encounters, dice, tonight's prep, session notes, party details, and campaign memory. On phones, use the Notes tab."],
+  ["Notes area", "Use combat, saved encounters, continuity, dice, tonight's prep, session notes, party details, and campaign memory. On phones, use the Notes tab."],
   ["Command Console", "Type your request, choose a mode, set context toggles, use Spark, and send."]
 ];
 
 const commandCenter = [
   ["Mode buttons", "Decide the kind of AI task. Use Rules for sourced rules answers, Encounter for combat design, NPC for non-player characters, Character for party-ready characters, Recap for campaign history, Summarize for notes, and Auto when the task mixes categories."],
-  ["Context toggles", "Decide what information the AI can use. Turn on Campaign Memory for saved story context, Party Info for party-aware answers, and Rules for citations from ready-to-use documents."],
+  ["Context toggles", "Decide what information the AI can use. Turn on Campaign Memory for saved story context and continuity, Party Info for party-aware answers, and Rules for citations from ready-to-use documents."],
   ["Command Console", "Type the instruction you want DNDMind to perform, then click Send. Specific prompts produce better cards and fewer follow-up questions."],
   ["Structured cards", "Reusable results such as characters, NPCs, quests, locations, encounters, and summaries. Save character cards to the party list and save other useful cards as campaign memory."],
   ["Tool results", "Calculations or app actions performed by the system, such as dice rolls, rules search, memory search, and encounter checks."],
@@ -103,6 +109,8 @@ const commandCenter = [
 ];
 
 const knowledgeGuide = [
+  ["SRD rules", "Built-in 2014 SRD 5.1 rules search for quick cited lookups, separate from your campaign notes."],
+  ["Monster Library", "Searchable SRD monster stat blocks that can be copied into encounter plans or active combat."],
   ["Rules", "Rules references for cited rulings, such as advantage, conditions, actions, spells, or table procedures."],
   ["Homebrew", "Custom table rules, house mechanics, custom monsters, custom items, or setting-specific mechanics."],
   ["NPC notes", "Names, motives, secrets, relationships, recurring behavior, and hooks tied to campaign characters."],
@@ -114,6 +122,7 @@ const knowledgeGuide = [
 
 const knowledgeSteps = [
   "Open Campaign Knowledge in the left sidebar.",
+  "Use the Rules search at the top first if you want an SRD citation.",
   "Give the entry a clear title, such as Blackwater Mine Lore or House Rules - Resting.",
   "Choose Rules for rules references, or Homebrew for custom table mechanics.",
   "Download a template if you want a friendly starting shape.",
@@ -132,7 +141,7 @@ const templateGuide = [
 
 const contextToggleGuide = [
   ["Rules", "Turn on for cited rules answers from ready-to-use rules entries.", "Turn off for freeform story, brainstorming, or answers that do not need rules lookup."],
-  ["Campaign Memory", "Turn on when saved NPCs, quests, locations, summaries, or notes should matter.", "Turn off when you want a fresh idea that does not depend on this campaign."],
+  ["Campaign Memory", "Turn on when saved NPCs, quests, locations, summaries, continuity, or notes should matter.", "Turn off when you want a fresh idea that does not depend on this campaign."],
   ["Party Info", "Turn on for encounter balance, tactics, difficulty, or character-aware advice.", "Turn off when the party is not relevant to the answer."],
   ["Homebrew", "Turn on when custom rules or house mechanics should affect the answer.", "Turn off when you want standard rules or story context only."]
 ];
@@ -210,6 +219,42 @@ const storyHookStatuses = [
   ["Dropped", "No longer planned for play."]
 ];
 
+const rulesLibraryGuide = [
+  ["Search SRD rules", "Use terms like advantage, cover, concentration, opportunity attack, or death saves. Click Use when you want that citation in the command console."],
+  ["Actions / Conditions", "Browse common SRD actions, bonus actions, reactions, conditions, concentration, and turn-economy references."],
+  ["Monster Library", "Search by name, type, size, or CR range. Review AC, HP, XP, ability scores, traits, actions, reactions, legendary actions, and citation details."],
+  ["Add Encounter", "Copies the selected monster into the encounter plan you are editing."],
+  ["Add Combat", "Copies the selected monster into active combat with HP, AC, traits, actions, and source details."]
+];
+
+const continuityGuide = [
+  ["Fact", "A confirmed truth, such as who holds a title or what happened to an NPC."],
+  ["Timeline Event", "Something that happened at a known point in the campaign."],
+  ["Hook", "An unresolved thread the party may pursue."],
+  ["Rumor", "Something characters heard but have not confirmed."],
+  ["Theory", "A player or DM theory that should not be treated as canon yet."],
+  ["Faction Development", "A change in a faction's goal, power, leadership, or relationship."],
+  ["Retcon", "An intentional correction to earlier continuity."],
+  ["Contradiction", "A warning that two pieces of campaign information may conflict."]
+];
+
+const continuityControls = [
+  ["Propose", "Saves a new continuity record for review without making it canon."],
+  ["Canonize", "Marks a proposed record as established campaign truth."],
+  ["Resolve", "Marks a hook, rumor, theory, contradiction, or retcon as settled."],
+  ["Archive", "Hides a record from the active continuity list."],
+  ["Check", "Compares a recap, reveal, or new idea against saved continuity records."]
+];
+
+const combatGuide = [
+  ["Start", "Creates active combat for the current campaign or session."],
+  ["Add PCs", "Copies party characters into combat as snapshots."],
+  ["Add NPC / Monster", "Adds a manual combatant when you do not need the SRD monster library."],
+  ["Previous / Next", "Moves backward or forward through initiative and rounds."],
+  ["Edit", "Updates HP, temp HP, AC, conditions, concentration, death saves, and notes."],
+  ["End", "Ends active combat and clears the combat panel."]
+];
+
 const steps: GuideStep[] = [
   {
     title: "Create Campaign",
@@ -243,6 +288,7 @@ const steps: GuideStep[] = [
     where: "Campaign area -> Campaign Knowledge",
     do: [
       "Open the Campaign Knowledge area.",
+      "Use the built-in SRD rules search first when you want a cited rules reference.",
       "Upload or paste rules, lore, notes, or NPC details.",
       "Click Add to Campaign.",
       "Ask a Rules mode question such as: How does advantage work?"
@@ -260,6 +306,30 @@ const steps: GuideStep[] = [
     ],
     expected: "The summary appears with extracted campaign objects and useful memory entries.",
     why: "Session notes turn table events into future context that DNDMind can retrieve."
+  },
+  {
+    title: "Track Continuity",
+    where: "Notes area -> Continuity",
+    do: [
+      "Add important facts, timeline events, hooks, rumors, theories, faction developments, retcons, or contradictions.",
+      "Leave new records proposed until you are sure they are established.",
+      "Use Canonize when a record is official campaign truth.",
+      "Use Check before a reveal or recap that might conflict with canon."
+    ],
+    expected: "DNDMind can keep canon separate from rumors, theories, and draft ideas when Campaign Memory is enabled.",
+    why: "Continuity prevents a useful brainstorm from accidentally becoming campaign truth."
+  },
+  {
+    title: "Run Combat",
+    where: "Notes area -> Combat",
+    do: [
+      "Start active combat, or start from a saved encounter.",
+      "Add party members, NPCs, and monsters.",
+      "Track initiative, HP, temp HP, AC, conditions, concentration, death saves, and notes.",
+      "Ask for tactical help while combat is active."
+    ],
+    expected: "DNDMind can see the active fight and offer advice based on the current table state.",
+    why: "Combat is a DM-managed tracker. It helps with live decisions without secretly changing party sheets or monster library records."
   },
   {
     title: "Ask AI",
@@ -327,6 +397,13 @@ const tryCards: TryCard[] = [
     expected: "DNDMind gives a concise rules answer with citations from ready-to-use rules."
   },
   {
+    title: "Check Continuity",
+    mode: "Auto",
+    toggles: "Campaign Memory ON",
+    prompt: "Check whether this reveal contradicts canon: Captain Vey died before Session 4.",
+    expected: "DNDMind points out related continuity records or likely conflicts for the DM to judge."
+  },
+  {
     title: "Generate an NPC",
     mode: "NPC",
     toggles: "Campaign Memory ON, Party Info optional",
@@ -346,6 +423,13 @@ const tryCards: TryCard[] = [
     toggles: "Campaign Memory ON, Party Info ON",
     prompt: "Create a medium encounter for this party involving the Ashen Knives.",
     expected: "DNDMind returns an encounter briefing, tool result, and structured encounter card."
+  },
+  {
+    title: "Run Active Combat",
+    mode: "Auto",
+    toggles: "Campaign Memory ON, Party Info ON",
+    prompt: "What should the current monster do, given the party HP and conditions?",
+    expected: "DNDMind uses the active combat snapshot to suggest a table-ready move."
   },
   {
     title: "Summarize Session Notes",
@@ -383,6 +467,10 @@ const prompts = [
   "Generate a suspicious NPC connected to Captain Vey.",
   "Generate a level 3 adventurer tied to this campaign who could work as a backup PC, rival, or hireling.",
   "Create a medium encounter for this party involving the Ashen Knives.",
+  "Search the SRD monster library for CR 1 undead.",
+  "What should the current monster do, given the party HP and conditions?",
+  "Turn this recap into proposed continuity records, but do not canonize anything yet.",
+  "Check whether this reveal contradicts canon: Captain Vey died before Session 4.",
   "Recap the campaign so far and list the unresolved hooks.",
   "Roll 1d20+5 for perception.",
   "Summarize these session notes and extract NPCs, quests, and hooks.",
@@ -395,6 +483,8 @@ const workflows: Workflow[] = [
     title: "Prepare a Session",
     steps: [
       "Review the memory panel for unresolved hooks, NPCs, and locations.",
+      "Review Continuity for canon facts, rumors, theories, retcons, and contradictions.",
+      "Search the Monster Library if you need SRD stat blocks for planned fights.",
       "Check that Campaign Memory is enabled.",
       "Ask for an opening scene tied to the last session.",
       "Generate an NPC or encounter for the next likely scene.",
@@ -405,10 +495,11 @@ const workflows: Workflow[] = [
     title: "Live Play",
     steps: [
       "Use Auto mode for mixed table help or Encounter mode for tactical moments.",
+      "Use Combat to track initiative, HP, conditions, concentration, and death saves.",
       "Roll dice from the command console or dice roller.",
       "Ask quick rules questions in Rules mode when a ruling needs support.",
-      "Search campaign memory for names, places, and unresolved hooks.",
-      "Save important characters, NPCs, hooks, or encounter results before moving on. Saved encounters appear later in Campaign Memory."
+      "Search campaign memory or continuity for names, places, rumors, canon facts, and unresolved hooks.",
+      "Save important characters, NPCs, hooks, continuity records, or encounter results before moving on. Saved encounters appear later in Campaign Memory."
     ]
   },
   {
@@ -417,7 +508,9 @@ const workflows: Workflow[] = [
       "Paste raw notes into Session Notes.",
       "Click Summarize or use Summarize mode.",
       "Review extracted NPCs, quests, locations, and hooks.",
-      "Save the summary if it accurately captures the session."
+      "Save the summary if it accurately captures the session.",
+      "Save proposed continuity for major facts, timeline events, rumors, theories, retcons, or contradictions.",
+      "Canonize only the continuity records you are sure are established."
     ]
   }
 ];
@@ -451,12 +544,32 @@ const troubleshooting: TroubleshootingItem[] = [
   {
     problem: "Memory answer seems empty.",
     cause: "The active campaign has little saved memory, or Campaign Memory is off.",
-    fix: ["Enable Campaign Memory.", "Add session notes.", "Summarize and save useful cards before asking again."]
+    fix: ["Enable Campaign Memory.", "Add session notes.", "Summarize and save useful cards before asking again.", "Add or canonize a continuity record if the detail is an important campaign truth."]
+  },
+  {
+    problem: "DNDMind treats a rumor like canon.",
+    cause: "The rumor may be saved in broad campaign memory, or a continuity record may have been canonized too early.",
+    fix: ["Open Continuity.", "Search for the rumor, theory, or fact.", "Edit unclear wording.", "Leave rumors and theories proposed until they are confirmed.", "Archive or resolve records you no longer want active."]
+  },
+  {
+    problem: "The continuity checker shows a conflict.",
+    cause: "Your proposed text matches an existing canon record, retcon, contradiction, or timing marker.",
+    fix: ["Read the warning and matched record title.", "Search Continuity for related names or tags.", "Decide whether the new idea is wrong, a deliberate retcon, or a reveal that needs clearer explanation.", "Add a retcon or contradiction record if you want to track the change."]
   },
   {
     problem: "Encounter does not use party info.",
     cause: "Party Info is off or party members are missing details.",
     fix: ["Enable Party Info.", "Add level, HP, AC, class, and notes for each character.", "Ask again in Encounter mode."]
+  },
+  {
+    problem: "Combat does not match the party sheet.",
+    cause: "Combatants are snapshots. Updating HP or conditions inside combat does not update the saved party character.",
+    fix: ["Update the combatant during the fight.", "After combat, open Party if you want to copy lasting HP, conditions, or notes back to a character.", "Use character History for long-term progress notes."]
+  },
+  {
+    problem: "I cannot add a monster to an encounter or combat.",
+    cause: "There may be no active encounter edit form, no active combat, or no SRD monster matching the search filters.",
+    fix: ["To use Add Encounter, open or edit an encounter plan first.", "To use Add Combat, start combat first.", "Search the Monster Library again with fewer filters.", "Add a manual NPC or monster in Combat if the SRD library does not have the creature you need."]
   },
   {
     problem: "DNDMind answers from the wrong campaign.",
@@ -494,8 +607,16 @@ const glossary = [
   ["Archived Campaign", "A campaign moved out of the active list but still available to restore later."],
   ["Campaign Knowledge", "Source text added to a campaign so DNDMind can search and cite it."],
   ["Campaign Memory", "Saved notes, NPCs, quests, locations, encounters, and summaries DNDMind can use later."],
+  ["Canonize", "Mark a proposed continuity record as established campaign truth."],
+  ["Combat Snapshot", "A copy of party or monster state used inside active combat. Changes there do not automatically update the original party character or SRD monster."],
+  ["Continuity", "The stricter campaign truth layer for facts, timeline events, hooks, rumors, theories, faction developments, retcons, and contradictions."],
+  ["Continuity Checker", "A tool that compares a recap, reveal, or new idea against saved continuity records."],
   ["Context Toggle", "A switch that controls which saved information DNDMind may use for the next prompt."],
   ["Draft", "A local browser copy of session notes while you type."],
+  ["Monster Library", "Searchable SRD monster stat blocks that can be copied into encounter plans or active combat."],
+  ["Proposed Continuity", "A continuity record saved for review but not yet treated as canon."],
+  ["Retcon", "An intentional correction to earlier campaign continuity."],
+  ["SRD", "The System Reference Document rules content used by the built-in rules and monster references."],
   ["Task Mode", "A mode button that tells DNDMind what kind of answer to produce."],
   ["Structured Card", "A generated character, NPC, quest, location, encounter, or summary that you can save."],
   ["Story Hook", "An unresolved thread, rumor, lead, or active plot point saved in campaign memory."],
@@ -511,6 +632,9 @@ const toc = [
   ["Command Center", "command-center"],
   ["Campaign Menu", "campaign-menu"],
   ["Knowledge", "campaign-knowledge"],
+  ["Rules Library", "rules-library"],
+  ["Continuity", "continuity"],
+  ["Combat", "combat"],
   ["Context", "context-toggles"],
   ["Party", "party"],
   ["Sessions", "sessions"],
@@ -759,6 +883,58 @@ export default function ManualPage() {
                 </div>
               </ManualSection>
 
+              <ManualSection id="rules-library" eyebrow="Built-In References" title="Rules and Monster Library">
+                <p className="max-w-4xl text-sm leading-6 text-moss/75">
+                  The top of Campaign Knowledge includes the imported 2014 SRD 5.1 rules corpus. SRD results are global official references; Campaign Knowledge entries are your campaign's own material.
+                </p>
+                <div className="mt-5 grid gap-4 md:grid-cols-2">
+                  {rulesLibraryGuide.map(([title, detail]) => (
+                    <InfoCard key={title} title={title} detail={detail} tone="definition" />
+                  ))}
+                </div>
+                <div className="mt-5 grid gap-4 md:grid-cols-2">
+                  <InfoCard title="Use a citation in chat" detail="Search a rules phrase, review matching SRD entries, then click Use to place that citation into the command console before sending your question." tone="definition" />
+                  <InfoCard title="Monster snapshots" detail="Adding a monster copies its SRD stats into an encounter or combat. Later HP and note changes do not edit the SRD library." tone="warning" />
+                </div>
+              </ManualSection>
+
+              <ManualSection id="continuity" eyebrow="Campaign Truth" title="Continuity">
+                <p className="max-w-4xl text-sm leading-6 text-moss/75">
+                  Continuity is the campaign truth board. Use it to separate canon facts from proposed ideas, rumors, theories, retcons, contradictions, and unresolved hooks.
+                </p>
+                <div className="mt-5 grid gap-4 md:grid-cols-2">
+                  {continuityGuide.map(([title, detail]) => (
+                    <InfoCard key={title} title={title} detail={detail} tone="definition" />
+                  ))}
+                </div>
+                <div className="mt-5 grid gap-4 md:grid-cols-2">
+                  {continuityControls.map(([title, detail]) => (
+                    <InfoCard key={title} title={title} detail={detail} tone={title === "Canonize" ? "warning" : "plain"} />
+                  ))}
+                </div>
+                <article className="mt-5 rounded-lg border border-moss/15 bg-white p-4 shadow-sm">
+                  <h4 className="text-base font-semibold text-ink">Good continuity habit</h4>
+                  <p className="mt-2 text-sm leading-6 text-moss/75">
+                    Save a record as proposed first, then canonize only when you are sure it is established at the table. The checker can flag likely conflicts, but the DM still decides what is true.
+                  </p>
+                </article>
+              </ManualSection>
+
+              <ManualSection id="combat" eyebrow="Live Table State" title="Combat">
+                <p className="max-w-4xl text-sm leading-6 text-moss/75">
+                  Combat is a lightweight initiative and table-state tracker. Use it to manage active fights, add party members, add NPCs or monsters, track HP, mark conditions, record concentration, and move through turns.
+                </p>
+                <div className="mt-5 grid gap-4 md:grid-cols-2">
+                  {combatGuide.map(([title, detail]) => (
+                    <InfoCard key={title} title={title} detail={detail} tone="definition" />
+                  ))}
+                </div>
+                <div className="mt-5 grid gap-4 md:grid-cols-2">
+                  <InfoCard title="Start from an encounter" detail="Open a saved encounter and click Start Combat to snapshot the current party and encounter lineup into active combat." tone="definition" />
+                  <InfoCard title="DM-managed state" detail="DNDMind can use active combat as context, but it does not automatically apply damage, end conditions, or sync combat HP back to party characters." tone="warning" />
+                </div>
+              </ManualSection>
+
               <ManualSection id="context-toggles" eyebrow="Sources" title="Context Toggles">
                 <p className="max-w-4xl text-sm leading-6 text-moss/75">
                   Context toggles control what information DNDMind may use for the next answer. They do not erase or change saved data; they only shape the prompt you are about to send.
@@ -985,7 +1161,7 @@ export default function ManualPage() {
                 <p className="text-xs font-semibold uppercase tracking-[0.16em] text-copper">Context Toggles</p>
                 <div className="mt-3 space-y-3 text-sm leading-6 text-moss/75">
                   <p><strong className="text-ink">Rules:</strong> uses ready-to-use rules and citations.</p>
-                  <p><strong className="text-ink">Campaign Memory:</strong> uses summaries, NPCs, quests, and locations.</p>
+                  <p><strong className="text-ink">Campaign Memory:</strong> uses summaries, NPCs, quests, locations, and continuity.</p>
                   <p><strong className="text-ink">Party Info:</strong> uses level, HP, AC, class, race, and notes.</p>
                   <p><strong className="text-ink">Homebrew:</strong> reserved for custom campaign rules.</p>
                 </div>
@@ -999,7 +1175,7 @@ export default function ManualPage() {
               <div className="rounded-lg border border-moss/15 bg-white p-4 shadow-sm">
                 <p className="text-xs font-semibold uppercase tracking-[0.16em] text-copper">Beginner Rule</p>
                 <p className="mt-3 text-sm leading-6 text-moss/75">
-                  Save anything you want to reuse. Summaries and saved cards are what turn one-off answers into campaign memory.
+                  Save anything you want to reuse. Summaries and saved cards become campaign memory; proposed continuity becomes canon only when you choose Canonize.
                 </p>
               </div>
             </aside>

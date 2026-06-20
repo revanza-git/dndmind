@@ -890,6 +890,159 @@ app.MapGet("/api/campaigns/{campaignId:guid}/memory", async (Guid campaignId, Np
     return Results.Ok(new CampaignMemoryDto(npcs, quests, locations, encounters, events, hooks));
 });
 
+app.MapGet("/api/campaigns/{campaignId:guid}/continuity", async (Guid campaignId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    if (await LoadCampaign(campaignId, db) is null)
+    {
+        return Results.NotFound(new { error = "Campaign not found." });
+    }
+
+    await EnsureDemoClientSeed(db, campaignId, clientOwnerId, demoCampaignId, DemoClientOwnerId);
+    var records = await LoadContinuityRecords(campaignId, clientOwnerId, db, includeArchived: false);
+    return Results.Ok(records);
+});
+
+app.MapPost("/api/campaigns/{campaignId:guid}/continuity", async (Guid campaignId, SaveContinuityRecordRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    if (await LoadCampaign(campaignId, db) is null)
+    {
+        return Results.NotFound(new { error = "Campaign not found." });
+    }
+
+    var validation = await ValidateContinuityWrite(campaignId, clientOwnerId, request, db);
+    if (validation.Error is not null)
+    {
+        return Results.BadRequest(new { error = validation.Error });
+    }
+
+    var status = "proposed";
+    var sourceType = NormalizeContinuitySourceType(request.SourceType) ?? "manual";
+    var metadata = MergeContinuityMetadata(request.Metadata, clientOwnerId);
+    const string sql = """
+        INSERT INTO continuity_records (
+          campaign_id, client_owner_id, type, title, body, status, occurred_at_text, session_id,
+          related_entity_type, related_entity_id, source_type, source_ref, confidence, tags, metadata)
+        VALUES (
+          @campaignId, @clientOwnerId, @type, @title, @body, @status, @occurredAtText, @sessionId,
+          @relatedEntityType, @relatedEntityId, @sourceType, @sourceRef, @confidence, @tags, @metadata)
+        RETURNING id, campaign_id, client_owner_id, type, title, body, status, occurred_at_text, session_id,
+                  related_entity_type, related_entity_id, source_type, source_ref, confidence, tags, metadata,
+                  created_at, updated_at, archived_at
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    AddContinuityWriteParameters(cmd, campaignId, clientOwnerId, request, validation.Type!, status, sourceType, metadata);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    await reader.ReadAsync();
+    var record = ReadContinuityRecord(reader);
+    return Results.Created($"/api/campaigns/{campaignId}/continuity/{record.Id}", new { id = record.Id, record });
+});
+
+app.MapPut("/api/campaigns/{campaignId:guid}/continuity/{recordId:guid}", async (Guid campaignId, Guid recordId, SaveContinuityRecordRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    if (await LoadContinuityRecord(recordId, campaignId, clientOwnerId, db) is null)
+    {
+        return Results.NotFound(new { error = "Continuity record not found." });
+    }
+
+    var validation = await ValidateContinuityWrite(campaignId, clientOwnerId, request, db);
+    if (validation.Error is not null)
+    {
+        return Results.BadRequest(new { error = validation.Error });
+    }
+
+    var status = NormalizeContinuityStatus(request.Status) ?? "proposed";
+    var sourceType = NormalizeContinuitySourceType(request.SourceType) ?? "manual";
+    var metadata = MergeContinuityMetadata(request.Metadata, clientOwnerId);
+    const string sql = """
+        UPDATE continuity_records
+        SET type = @type,
+            title = @title,
+            body = @body,
+            status = @status,
+            occurred_at_text = @occurredAtText,
+            session_id = @sessionId,
+            related_entity_type = @relatedEntityType,
+            related_entity_id = @relatedEntityId,
+            source_type = @sourceType,
+            source_ref = @sourceRef,
+            confidence = @confidence,
+            tags = @tags,
+            metadata = @metadata,
+            archived_at = CASE WHEN @status = 'archived' THEN COALESCE(archived_at, now()) ELSE archived_at END
+        WHERE id = @recordId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+        RETURNING id, campaign_id, client_owner_id, type, title, body, status, occurred_at_text, session_id,
+                  related_entity_type, related_entity_id, source_type, source_ref, confidence, tags, metadata,
+                  created_at, updated_at, archived_at
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("recordId", recordId);
+    AddContinuityWriteParameters(cmd, campaignId, clientOwnerId, request, validation.Type!, status, sourceType, metadata);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    await reader.ReadAsync();
+    var record = ReadContinuityRecord(reader);
+    return Results.Ok(new { id = record.Id, record });
+});
+
+app.MapPost("/api/campaigns/{campaignId:guid}/continuity/{recordId:guid}/canonize", async (Guid campaignId, Guid recordId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    return await UpdateContinuityStatus(campaignId, recordId, "canon", null, db, currentClient);
+});
+
+app.MapPost("/api/campaigns/{campaignId:guid}/continuity/{recordId:guid}/resolve", async (Guid campaignId, Guid recordId, ResolveContinuityRecordRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    return await UpdateContinuityStatus(campaignId, recordId, "resolved", request.Note, db, currentClient);
+});
+
+app.MapPost("/api/campaigns/{campaignId:guid}/continuity/{recordId:guid}/archive", async (Guid campaignId, Guid recordId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    return await UpdateContinuityStatus(campaignId, recordId, "archived", null, db, currentClient);
+});
+
+app.MapPost("/api/campaigns/{campaignId:guid}/continuity/check", async (Guid campaignId, ContinuityCheckRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    if (await LoadCampaign(campaignId, db) is null)
+    {
+        return Results.NotFound(new { error = "Campaign not found." });
+    }
+
+    await EnsureDemoClientSeed(db, campaignId, clientOwnerId, demoCampaignId, DemoClientOwnerId);
+    var records = await LoadContinuityRecords(campaignId, clientOwnerId, db, includeArchived: false);
+    var selected = (request.RecordIds ?? [])
+        .Select(id => records.FirstOrDefault(record => record.Id == id))
+        .Where(record => record is not null)
+        .Select(record => record!)
+        .ToList();
+    var textToCheck = string.Join("\n\n", new[] { request.Text }.Where(value => !string.IsNullOrWhiteSpace(value))
+        .Concat(selected.Select(record => $"{record.Title}\n{record.Body}"))).Trim();
+    if (string.IsNullOrWhiteSpace(textToCheck))
+    {
+        return Results.BadRequest(new { error = "text or recordIds are required." });
+    }
+
+    var warnings = CheckContinuity(textToCheck, records);
+    return Results.Ok(new ContinuityCheckResponse(textToCheck, warnings));
+});
+
 app.MapPost("/api/campaigns/{campaignId:guid}/npcs", async (Guid campaignId, SaveNpcRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
     if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
@@ -1787,6 +1940,52 @@ app.MapPost("/api/campaigns/{campaignId:guid}/encounters/{encounterId:guid}/star
     return Results.Ok(combat);
 });
 
+app.MapPost("/api/campaigns/{campaignId:guid}/encounters/{encounterId:guid}/monsters", async (Guid campaignId, Guid encounterId, AddMonsterToEncounterRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+    if (await LoadCampaign(campaignId, db) is null)
+    {
+        return Results.NotFound(new { error = "Campaign not found." });
+    }
+
+    var encounter = await LoadEncounterPlan(encounterId, campaignId, clientOwnerId, db);
+    if (encounter is null)
+    {
+        return Results.NotFound(new { error = "Encounter not found." });
+    }
+    var monster = await LoadRulesMonster(db, request.MonsterSlug, request.Ruleset, request.Version);
+    if (monster is null)
+    {
+        return Results.NotFound(new { error = "SRD monster not found." });
+    }
+
+    var updatedMonsters = AppendEncounterMonster(encounter.Monsters, monster, request);
+    var party = await LoadParty(campaignId, clientOwnerId, db);
+    var difficultyEstimate = BuildEncounterDifficultyEstimate(party, JsonSerializer.Deserialize<JsonElement[]>(updatedMonsters) ?? []);
+    const string sql = """
+        UPDATE encounters
+        SET monsters = @monsters,
+            difficulty_estimate = @difficultyEstimate,
+            metadata = metadata || jsonb_build_object('Monsters', CAST(@monsters AS jsonb), 'DifficultyEstimate', CAST(@difficultyEstimate AS jsonb)),
+            updated_at = now()
+        WHERE id = @encounterId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+          AND archived_at IS NULL
+        """;
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("encounterId", encounterId);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    cmd.Parameters.Add(new NpgsqlParameter("monsters", NpgsqlDbType.Jsonb) { Value = updatedMonsters });
+    cmd.Parameters.Add(new NpgsqlParameter("difficultyEstimate", NpgsqlDbType.Jsonb) { Value = JsonSerializer.Serialize(difficultyEstimate) });
+    await cmd.ExecuteNonQueryAsync();
+    return Results.Ok(await LoadEncounterPlan(encounterId, campaignId, clientOwnerId, db));
+});
+
 app.MapGet("/api/campaigns/{campaignId:guid}/combat/active", async (Guid campaignId, Guid? sessionId, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
     if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
@@ -1858,6 +2057,36 @@ app.MapPost("/api/campaigns/{campaignId:guid}/combat", async (Guid campaignId, S
     return Results.Created($"/api/combats/{combatId}", await LoadCombat(combatId, clientOwnerId, db));
 });
 
+app.MapPost("/api/campaigns/{campaignId:guid}/combats/{combatId:guid}/monsters", async (Guid campaignId, Guid combatId, AddMonsterToCombatRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+
+    var combat = await LoadCombat(combatId, clientOwnerId, db);
+    if (combat is null || combat.CampaignId != campaignId || combat.EndedAt is not null)
+    {
+        return Results.NotFound(new { error = "Active combat not found." });
+    }
+    var monster = await LoadRulesMonster(db, request.MonsterSlug, request.Ruleset, request.Version);
+    if (monster is null)
+    {
+        return Results.NotFound(new { error = "SRD monster not found." });
+    }
+
+    await using var connection = await db.OpenConnectionAsync();
+    await using var transaction = await connection.BeginTransactionAsync();
+    var quantity = Math.Clamp(request.Quantity ?? 1, 1, 50);
+    var startOrder = combat.Combatants.Count == 0 ? 0 : combat.Combatants.Max(item => item.TurnOrder) + 1;
+    for (var index = 1; index <= quantity; index++)
+    {
+        await InsertEncounterCombatant(connection, transaction, combatId, startOrder + index - 1, MonsterCombatantSeed(monster, quantity, index, request));
+    }
+    await transaction.CommitAsync();
+    return Results.Ok(await LoadCombat(combatId, clientOwnerId, db));
+});
+
 app.MapPost("/api/combats/{combatId:guid}/combatants", async (Guid combatId, SaveCombatantRequest request, NpgsqlDataSource db, ICurrentClientService currentClient) =>
 {
     if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
@@ -1884,11 +2113,13 @@ app.MapPost("/api/combats/{combatId:guid}/combatants", async (Guid combatId, Sav
     const string sql = """
         INSERT INTO combatants
           (combat_id, combatant_type, name, initiative, turn_order, hp_current, hp_max, temp_hp,
-           armor_class, conditions, concentrating, notes, source_type, source_id, source_metadata)
+           armor_class, conditions, concentrating, concentration_effect, concentration_status, concentration_ended_at,
+           death_save_successes, death_save_failures, death_save_state, notes, source_type, source_id, source_metadata)
         VALUES
           (@combatId, @combatantType, @name, @initiative,
            (SELECT COALESCE(max(turn_order), -1) + 1 FROM combatants WHERE combat_id = @combatId),
-           @hpCurrent, @hpMax, @tempHp, @armorClass, @conditions, @concentrating, @notes, @sourceType, @sourceId, @sourceMetadata)
+           @hpCurrent, @hpMax, @tempHp, @armorClass, @conditions, @concentrating, @concentrationEffect, @concentrationStatus, @concentrationEndedAt,
+           @deathSaveSuccesses, @deathSaveFailures, @deathSaveState, @notes, @sourceType, @sourceId, @sourceMetadata)
         RETURNING id
         """;
 
@@ -1933,6 +2164,12 @@ app.MapPut("/api/combatants/{combatantId:guid}", async (Guid combatantId, SaveCo
             armor_class = @armorClass,
             conditions = @conditions,
             concentrating = @concentrating,
+            concentration_effect = @concentrationEffect,
+            concentration_status = @concentrationStatus,
+            concentration_ended_at = @concentrationEndedAt,
+            death_save_successes = @deathSaveSuccesses,
+            death_save_failures = @deathSaveFailures,
+            death_save_state = @deathSaveState,
             notes = @notes,
             source_type = @sourceType,
             source_id = @sourceId,
@@ -2173,6 +2410,9 @@ app.MapPost("/api/chat", async (ChatRequest request, NpgsqlDataSource db, IHttpC
     IReadOnlyList<PartyCharacterDto> party = request.Context.UsePartyInfo
         ? await LoadParty(request.CampaignId, clientOwnerId, db)
         : Array.Empty<PartyCharacterDto>();
+    IReadOnlyList<ContinuityRecordDto> continuity = request.Context.UseCampaignMemory
+        ? await LoadContinuityContext(request.CampaignId, clientOwnerId, db)
+        : Array.Empty<ContinuityRecordDto>();
     var activeCombat = await LoadActiveCombat(request.CampaignId, request.SessionId, clientOwnerId, db);
     var conversationId = request.ConversationId ?? await CreateConversation(request.CampaignId, request.Message, db);
     await StoreMessage(conversationId, "user", request.Mode, request.Message, new { request.Context }, db);
@@ -2187,7 +2427,8 @@ app.MapPost("/api/chat", async (ChatRequest request, NpgsqlDataSource db, IHttpC
         campaign,
         party,
         session,
-        activeCombat);
+        activeCombat,
+        continuity);
 
     var requestAborted = httpContext.RequestAborted;
     var client = httpClientFactory.CreateClient("ai-worker");
@@ -2269,6 +2510,42 @@ app.MapPost("/api/rules/ingest", async (RulesIngestRequest request, IHttpClientF
     return response is null
         ? Results.Problem("DNDMind could not ingest the SRD rules corpus just now. Please try again in a moment.", statusCode: 502)
         : Results.Ok(response);
+});
+
+app.MapGet("/api/rules/entities", async (string? ruleset, string? version, string? type, string? entityType, string? q, NpgsqlDataSource db) =>
+{
+    var entities = await LoadRulesEntities(db, ruleset, version, entityType ?? type, q, null, 80);
+    return Results.Ok(entities);
+});
+
+app.MapGet("/api/rules/monsters", async (string? q, string? challengeRatingMin, string? challengeRatingMax, string? type, string? size, string? ruleset, string? version, NpgsqlDataSource db) =>
+{
+    var monsters = await LoadRulesMonsters(db, new MonsterSearchQuery(q, challengeRatingMin, challengeRatingMax, type, size, ruleset, version), null, 80);
+    return Results.Ok(monsters);
+});
+
+app.MapGet("/api/rules/monsters/{slug}", async (string slug, string? ruleset, string? version, NpgsqlDataSource db) =>
+{
+    var monster = await LoadRulesMonster(db, slug, ruleset, version);
+    return monster is null ? Results.NotFound(new { error = "SRD monster not found." }) : Results.Ok(monster);
+});
+
+app.MapGet("/api/rules/entities/{slug}", async (string slug, string? ruleset, string? version, string? type, string? entityType, NpgsqlDataSource db) =>
+{
+    var entities = await LoadRulesEntities(db, ruleset, version, entityType ?? type, null, slug, 1);
+    return entities.Count == 0 ? Results.NotFound(new { error = "Rule entity not found." }) : Results.Ok(entities[0]);
+});
+
+app.MapGet("/api/rules/conditions", async (string? ruleset, string? version, string? q, NpgsqlDataSource db) =>
+{
+    var entities = await LoadRulesEntities(db, ruleset, version, "condition", q, null, 80);
+    return Results.Ok(entities);
+});
+
+app.MapGet("/api/rules/actions", async (string? ruleset, string? version, string? q, NpgsqlDataSource db) =>
+{
+    var entities = await LoadRulesEntities(db, ruleset, version, "action,bonus_action,reaction", q, null, 80);
+    return Results.Ok(entities);
 });
 
 app.MapPost("/api/campaigns/{campaignId:guid}/recap", async (Guid campaignId, CampaignRecapRequest request, NpgsqlDataSource db, IHttpClientFactory httpClientFactory, ICurrentClientService currentClient) =>
@@ -2686,6 +2963,12 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           armor_class int NULL,
           conditions jsonb NOT NULL DEFAULT '[]'::jsonb,
           concentrating boolean NOT NULL DEFAULT false,
+          concentration_effect text NULL,
+          concentration_status text NOT NULL DEFAULT 'none',
+          concentration_ended_at timestamptz NULL,
+          death_save_successes int NULL,
+          death_save_failures int NULL,
+          death_save_state text NULL,
           notes text NULL,
           source_type text NULL,
           source_id uuid NULL,
@@ -2723,6 +3006,32 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           CONSTRAINT hooks_status_check CHECK (status IN ('open', 'rumor', 'lead', 'active', 'resolved', 'dropped'))
         );
 
+        CREATE TABLE IF NOT EXISTS continuity_records (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          campaign_id uuid NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+          client_owner_id text NOT NULL DEFAULT 'dndmind-demo-client',
+          type text NOT NULL,
+          title text NOT NULL,
+          body text NOT NULL,
+          status text NOT NULL DEFAULT 'proposed',
+          occurred_at_text text NULL,
+          session_id uuid NULL REFERENCES sessions(id) ON DELETE SET NULL,
+          related_entity_type text NULL,
+          related_entity_id uuid NULL,
+          source_type text NOT NULL DEFAULT 'manual',
+          source_ref text NULL,
+          confidence numeric NULL,
+          tags text[] NOT NULL DEFAULT ARRAY[]::text[],
+          metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now(),
+          archived_at timestamptz NULL,
+          CONSTRAINT continuity_records_type_check CHECK (type IN ('fact', 'timeline_event', 'hook', 'rumor', 'theory', 'faction_development', 'retcon', 'contradiction')),
+          CONSTRAINT continuity_records_status_check CHECK (status IN ('proposed', 'canon', 'contradicted', 'resolved', 'archived')),
+          CONSTRAINT continuity_records_source_type_check CHECK (source_type IN ('manual', 'chat', 'session_summary', 'structured_card', 'import')),
+          CONSTRAINT continuity_records_confidence_check CHECK (confidence IS NULL OR (confidence >= 0 AND confidence <= 1))
+        );
+
         CREATE TABLE IF NOT EXISTS party_character_events (
           id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
           campaign_id uuid NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -2756,6 +3065,16 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         ALTER TABLE encounters ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
         ALTER TABLE encounters ADD COLUMN IF NOT EXISTS archived_at timestamptz NULL;
         ALTER TABLE memory_events ADD COLUMN IF NOT EXISTS client_owner_id text;
+        ALTER TABLE continuity_records ADD COLUMN IF NOT EXISTS client_owner_id text;
+        ALTER TABLE continuity_records ADD COLUMN IF NOT EXISTS occurred_at_text text NULL;
+        ALTER TABLE continuity_records ADD COLUMN IF NOT EXISTS related_entity_type text NULL;
+        ALTER TABLE continuity_records ADD COLUMN IF NOT EXISTS related_entity_id uuid NULL;
+        ALTER TABLE continuity_records ADD COLUMN IF NOT EXISTS source_ref text NULL;
+        ALTER TABLE continuity_records ADD COLUMN IF NOT EXISTS confidence numeric NULL;
+        ALTER TABLE continuity_records ADD COLUMN IF NOT EXISTS tags text[] NOT NULL DEFAULT ARRAY[]::text[];
+        ALTER TABLE continuity_records ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb;
+        ALTER TABLE continuity_records ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+        ALTER TABLE continuity_records ADD COLUMN IF NOT EXISTS archived_at timestamptz NULL;
         ALTER TABLE combats ADD COLUMN IF NOT EXISTS client_owner_id text;
         ALTER TABLE party_character_events ADD COLUMN IF NOT EXISTS client_owner_id text;
         ALTER TABLE combats ADD COLUMN IF NOT EXISTS session_id uuid NULL REFERENCES sessions(id) ON DELETE SET NULL;
@@ -2771,6 +3090,12 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         ALTER TABLE combatants ADD COLUMN IF NOT EXISTS temp_hp int NULL;
         ALTER TABLE combatants ADD COLUMN IF NOT EXISTS conditions jsonb NOT NULL DEFAULT '[]'::jsonb;
         ALTER TABLE combatants ADD COLUMN IF NOT EXISTS concentrating boolean NOT NULL DEFAULT false;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS concentration_effect text NULL;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS concentration_status text NOT NULL DEFAULT 'none';
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS concentration_ended_at timestamptz NULL;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS death_save_successes int NULL;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS death_save_failures int NULL;
+        ALTER TABLE combatants ADD COLUMN IF NOT EXISTS death_save_state text NULL;
         ALTER TABLE combatants ADD COLUMN IF NOT EXISTS source_type text NULL;
         ALTER TABLE combatants ADD COLUMN IF NOT EXISTS source_id uuid NULL;
         ALTER TABLE combatants ADD COLUMN IF NOT EXISTS source_metadata jsonb NOT NULL DEFAULT '{}'::jsonb;
@@ -2788,6 +3113,7 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         UPDATE encounters SET monsters = COALESCE(NULLIF(monsters, 'null'::jsonb), metadata->'Monsters', metadata->'monsters', '[]'::jsonb) WHERE monsters = '[]'::jsonb;
         UPDATE encounters SET hooks = COALESCE(NULLIF(hooks, 'null'::jsonb), metadata->'CampaignHooks', metadata->'campaignHooks', '[]'::jsonb) WHERE hooks = '[]'::jsonb;
         UPDATE memory_events SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
+        UPDATE continuity_records SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE combats SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE party_characters SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
         UPDATE party_character_events SET client_owner_id = 'dndmind-demo-client' WHERE client_owner_id IS NULL;
@@ -2797,6 +3123,7 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         ALTER TABLE locations ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
         ALTER TABLE encounters ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
         ALTER TABLE memory_events ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
+        ALTER TABLE continuity_records ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
         ALTER TABLE combats ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
         ALTER TABLE party_characters ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
         ALTER TABLE party_character_events ALTER COLUMN client_owner_id SET DEFAULT 'dndmind-demo-client', ALTER COLUMN client_owner_id SET NOT NULL;
@@ -2877,6 +3204,62 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           created_at timestamptz NOT NULL DEFAULT now()
         );
 
+        CREATE TABLE IF NOT EXISTS rules_entities (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          source_id uuid NOT NULL REFERENCES rules_sources(id) ON DELETE CASCADE,
+          ruleset text NOT NULL,
+          version text NOT NULL,
+          entity_type text NOT NULL,
+          name text NOT NULL,
+          slug text NOT NULL,
+          summary text NOT NULL DEFAULT '',
+          body text NOT NULL DEFAULT '',
+          source_path text NULL,
+          source_heading text NULL,
+          source_chunk_id uuid NULL REFERENCES rules_chunks(id) ON DELETE SET NULL,
+          metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now()
+        );
+
+        CREATE TABLE IF NOT EXISTS rules_monsters (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          source_id uuid NOT NULL REFERENCES rules_sources(id) ON DELETE CASCADE,
+          ruleset text NOT NULL,
+          version text NOT NULL,
+          slug text NOT NULL,
+          name text NOT NULL,
+          size text NULL,
+          type text NULL,
+          subtype text NULL,
+          alignment text NULL,
+          armor_class int NULL,
+          hit_points int NULL,
+          hit_dice text NULL,
+          speed jsonb NOT NULL DEFAULT '{}'::jsonb,
+          ability_scores jsonb NOT NULL DEFAULT '{}'::jsonb,
+          saving_throws jsonb NOT NULL DEFAULT '{}'::jsonb,
+          skills jsonb NOT NULL DEFAULT '{}'::jsonb,
+          damage_vulnerabilities jsonb NOT NULL DEFAULT '[]'::jsonb,
+          damage_resistances jsonb NOT NULL DEFAULT '[]'::jsonb,
+          damage_immunities jsonb NOT NULL DEFAULT '[]'::jsonb,
+          condition_immunities jsonb NOT NULL DEFAULT '[]'::jsonb,
+          senses jsonb NOT NULL DEFAULT '{}'::jsonb,
+          languages text NULL,
+          challenge_rating text NULL,
+          xp int NULL,
+          proficiency_bonus int NULL,
+          traits jsonb NOT NULL DEFAULT '[]'::jsonb,
+          actions jsonb NOT NULL DEFAULT '[]'::jsonb,
+          reactions jsonb NOT NULL DEFAULT '[]'::jsonb,
+          legendary_actions jsonb NOT NULL DEFAULT '[]'::jsonb,
+          source_path text NULL,
+          source_chunk_id uuid NULL REFERENCES rules_chunks(id) ON DELETE SET NULL,
+          metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now()
+        );
+
         DO $$
         BEGIN
           IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rules_sources_ruleset_version_key') THEN
@@ -2888,7 +3271,35 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rules_chunks_document_chunk_key') THEN
             ALTER TABLE rules_chunks ADD CONSTRAINT rules_chunks_document_chunk_key UNIQUE (document_id, chunk_index);
           END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rules_entities_ruleset_version_type_slug_key') THEN
+            ALTER TABLE rules_entities ADD CONSTRAINT rules_entities_ruleset_version_type_slug_key UNIQUE (ruleset, version, entity_type, slug);
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rules_monsters_ruleset_version_slug_key') THEN
+            ALTER TABLE rules_monsters ADD CONSTRAINT rules_monsters_ruleset_version_slug_key UNIQUE (ruleset, version, slug);
+          END IF;
         END $$;
+
+        CREATE OR REPLACE FUNCTION monster_cr_sort_key(cr text)
+        RETURNS double precision AS $monster_cr_sort_key$
+        DECLARE
+          clean text := regexp_replace(COALESCE(cr, ''), '[^0-9/]', '', 'g');
+          parts text[];
+        BEGIN
+          IF clean = '' THEN
+            RETURN 999;
+          END IF;
+          IF position('/' in clean) > 0 THEN
+            parts := string_to_array(clean, '/');
+            IF array_length(parts, 1) = 2 AND parts[2]::double precision <> 0 THEN
+              RETURN parts[1]::double precision / parts[2]::double precision;
+            END IF;
+            RETURN 999;
+          END IF;
+          RETURN clean::double precision;
+        EXCEPTION WHEN others THEN
+          RETURN 999;
+        END;
+        $monster_cr_sort_key$ LANGUAGE plpgsql IMMUTABLE;
 
         CREATE INDEX IF NOT EXISTS idx_rules_sources_ruleset_version ON rules_sources(ruleset, version);
         CREATE INDEX IF NOT EXISTS idx_rules_documents_source_id ON rules_documents(source_id);
@@ -2898,6 +3309,13 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           ON rules_chunks USING ivfflat (embedding vector_cosine_ops)
           WITH (lists = 32)
           WHERE embedding IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_rules_entities_source_id ON rules_entities(source_id);
+        CREATE INDEX IF NOT EXISTS idx_rules_entities_lookup ON rules_entities(ruleset, version, entity_type, slug);
+        CREATE INDEX IF NOT EXISTS idx_rules_entities_search ON rules_entities USING gin (to_tsvector('english', name || ' ' || summary || ' ' || body));
+        CREATE INDEX IF NOT EXISTS idx_rules_monsters_source_id ON rules_monsters(source_id);
+        CREATE INDEX IF NOT EXISTS idx_rules_monsters_lookup ON rules_monsters(ruleset, version, slug);
+        CREATE INDEX IF NOT EXISTS idx_rules_monsters_filters ON rules_monsters(ruleset, version, type, size, challenge_rating);
+        CREATE INDEX IF NOT EXISTS idx_rules_monsters_search ON rules_monsters USING gin (to_tsvector('english', name || ' ' || COALESCE(type, '') || ' ' || COALESCE(subtype, '')));
 
         CREATE INDEX IF NOT EXISTS idx_campaigns_archived_at ON campaigns(archived_at);
         CREATE INDEX IF NOT EXISTS idx_npcs_campaign_id ON npcs(campaign_id);
@@ -2924,6 +3342,10 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
         CREATE INDEX IF NOT EXISTS idx_combatants_turn_order ON combatants(combat_id, initiative DESC NULLS LAST, turn_order ASC, created_at ASC);
         CREATE INDEX IF NOT EXISTS idx_memory_events_campaign_client_owner ON memory_events(campaign_id, client_owner_id);
         CREATE INDEX IF NOT EXISTS idx_hooks_campaign_client_owner ON hooks(campaign_id, client_owner_id, status);
+        CREATE INDEX IF NOT EXISTS idx_continuity_records_campaign_client_owner
+          ON continuity_records(campaign_id, client_owner_id, status, type, archived_at);
+        CREATE INDEX IF NOT EXISTS idx_continuity_records_related_entity
+          ON continuity_records(campaign_id, client_owner_id, related_entity_type, related_entity_id);
 
         DO $$
         BEGIN
@@ -2953,6 +3375,15 @@ static async Task EnsureRagSchema(NpgsqlDataSource db)
           END IF;
           IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'hooks_updated_at') THEN
             CREATE TRIGGER hooks_updated_at BEFORE UPDATE ON hooks FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'rules_entities_updated_at') THEN
+            CREATE TRIGGER rules_entities_updated_at BEFORE UPDATE ON rules_entities FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'rules_monsters_updated_at') THEN
+            CREATE TRIGGER rules_monsters_updated_at BEFORE UPDATE ON rules_monsters FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'continuity_records_updated_at') THEN
+            CREATE TRIGGER continuity_records_updated_at BEFORE UPDATE ON continuity_records FOR EACH ROW EXECUTE FUNCTION set_updated_at();
           END IF;
         END $$;
 
@@ -3099,6 +3530,23 @@ static async Task EnsureDemoSeedData(NpgsqlDataSource db, Guid demoCampaignId, s
         ) AS seed(title, description, status, related_entity_type, related_entity_name)
         WHERE NOT EXISTS (
           SELECT 1 FROM hooks
+          WHERE campaign_id = @campaignId
+            AND client_owner_id = @clientOwnerId
+            AND title = seed.title
+        );
+
+        INSERT INTO continuity_records (campaign_id, client_owner_id, type, title, body, status, occurred_at_text, session_id, related_entity_type, source_type, source_ref, confidence, tags, metadata)
+        SELECT @campaignId, @clientOwnerId, seed.type, seed.title, seed.body, seed.status, seed.occurred_at_text, '22222222-2222-2222-2222-222222222222', seed.related_entity_type, 'manual', 'demo_seed', seed.confidence, seed.tags, '{"source":"demo_seed"}'::jsonb || jsonb_build_object('clientOwnerId', @clientOwnerId)
+        FROM (
+          VALUES
+            ('timeline_event', 'Captain Vey betrays the party', 'Captain Vey sold the old royal map to the Ashen Knives and escaped through the smuggler tunnel beneath Blackwater Mine.', 'canon', 'Session 1', 'npc', 1.0::numeric, ARRAY['captain vey', 'ashen knives', 'blackwater mine']),
+            ('fact', 'The Dawn Shard reacts to the bronze door', 'Orren Vale recovered the Dawn Shard, and it pulsed when brought near the sealed bronze door under Blackwater Mine.', 'canon', 'Session 1', 'location', 1.0::numeric, ARRAY['dawn shard', 'blackwater mine']),
+            ('hook', 'Who funded Captain Vey?', 'The party knows Vey sold the map, but not who paid for the betrayal.', 'proposed', 'After Session 1', 'quest', 0.8::numeric, ARRAY['captain vey', 'betrayal']),
+            ('rumor', 'Ashen Knives watchers are inside Eldermire', 'A black feather at the Silver Lantern Inn points toward Ashen Knives observers, but no watcher has been confirmed.', 'proposed', 'After Session 1', 'faction', 0.55::numeric, ARRAY['ashen knives', 'silver lantern inn']),
+            ('theory', 'The bronze door may seal an old shrine', 'One possible explanation is that the bronze door opens an old shrine, but this has not been established.', 'proposed', 'After Session 1', 'location', 0.35::numeric, ARRAY['blackwater mine', 'bronze door'])
+        ) AS seed(type, title, body, status, occurred_at_text, related_entity_type, confidence, tags)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM continuity_records
           WHERE campaign_id = @campaignId
             AND client_owner_id = @clientOwnerId
             AND title = seed.title
@@ -3278,6 +3726,32 @@ static async Task EnsureDemoClientSeed(NpgsqlDataSource db, Guid campaignId, str
               AND existing.client_owner_id = @clientOwnerId
               AND existing.title = seed.title
           );
+
+        WITH target_session AS (
+          SELECT id
+          FROM sessions
+          WHERE campaign_id = @campaignId
+            AND client_owner_id = @clientOwnerId
+          ORDER BY session_number ASC, created_at ASC
+          LIMIT 1
+        )
+        INSERT INTO continuity_records (
+          campaign_id, client_owner_id, type, title, body, status, occurred_at_text, session_id,
+          related_entity_type, related_entity_id, source_type, source_ref, confidence, tags, metadata,
+          created_at, updated_at, archived_at
+        )
+        SELECT campaign_id, @clientOwnerId, type, title, body, status, occurred_at_text, (SELECT id FROM target_session),
+               related_entity_type, related_entity_id, source_type, source_ref, confidence, tags,
+               metadata || jsonb_build_object('clientOwnerId', @clientOwnerId), created_at, updated_at, archived_at
+        FROM continuity_records seed
+        WHERE campaign_id = @campaignId
+          AND client_owner_id = @demoClientOwnerId
+          AND NOT EXISTS (
+            SELECT 1 FROM continuity_records existing
+            WHERE existing.campaign_id = seed.campaign_id
+              AND existing.client_owner_id = @clientOwnerId
+              AND existing.title = seed.title
+          );
         """;
 
     await using var connection = await db.OpenConnectionAsync();
@@ -3413,6 +3887,323 @@ static async Task<List<PartyCharacterDto>> LoadParty(Guid campaignId, string cli
     return party;
 }
 
+static async Task<List<RulesEntityDto>> LoadRulesEntities(
+    NpgsqlDataSource db,
+    string? ruleset,
+    string? version,
+    string? entityType,
+    string? query,
+    string? slug,
+    int limit)
+{
+    var resolvedRuleset = string.IsNullOrWhiteSpace(ruleset) ? "dnd5e" : ruleset.Trim();
+    var resolvedVersion = string.IsNullOrWhiteSpace(version) || string.Equals(version.Trim(), "latest", StringComparison.OrdinalIgnoreCase)
+        ? null
+        : version.Trim();
+    var types = NormalizeRuleEntityTypes(entityType);
+    var sql = new StringBuilder("""
+        WITH selected_source AS (
+          SELECT id, ruleset, version, license_name, license_url, source_url
+          FROM rules_sources
+          WHERE ruleset = @ruleset
+            AND (@version IS NULL OR version = @version)
+          ORDER BY created_at DESC, version DESC
+          LIMIT 1
+        )
+        SELECT re.id, re.source_id, re.ruleset, re.version, re.entity_type, re.name, re.slug,
+               re.summary, re.body, re.source_path, re.source_heading, re.source_chunk_id, re.metadata,
+               rd.id AS document_id, ss.license_name, ss.license_url, ss.source_url, re.created_at, re.updated_at
+        FROM rules_entities re
+        JOIN selected_source ss ON ss.id = re.source_id
+        LEFT JOIN rules_chunks rc ON rc.id = re.source_chunk_id
+        LEFT JOIN rules_documents rd ON rd.id = rc.document_id
+        WHERE 1 = 1
+        """);
+
+    if (types.Length > 0)
+    {
+        sql.AppendLine("          AND re.entity_type = ANY(@entityTypes)");
+    }
+    if (!string.IsNullOrWhiteSpace(slug))
+    {
+        sql.AppendLine("          AND re.slug = @slug");
+    }
+    if (!string.IsNullOrWhiteSpace(query))
+    {
+        sql.AppendLine("""
+          AND (
+            re.name ILIKE ('%' || @query || '%')
+            OR re.slug ILIKE ('%' || @query || '%')
+            OR re.summary ILIKE ('%' || @query || '%')
+            OR re.body ILIKE ('%' || @query || '%')
+          )
+        """);
+    }
+    sql.AppendLine("""
+        ORDER BY
+          CASE re.entity_type WHEN 'action' THEN 0 WHEN 'bonus_action' THEN 1 WHEN 'reaction' THEN 2 WHEN 'condition' THEN 3 ELSE 4 END,
+          re.name ASC
+        LIMIT @limit
+        """);
+
+    var entities = new List<RulesEntityDto>();
+    await using var cmd = db.CreateCommand(sql.ToString());
+    cmd.Parameters.AddWithValue("ruleset", resolvedRuleset);
+    cmd.Parameters.Add(new NpgsqlParameter("version", NpgsqlDbType.Text) { Value = (object?)resolvedVersion ?? DBNull.Value });
+    cmd.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 200));
+    if (types.Length > 0)
+    {
+        cmd.Parameters.Add(new NpgsqlParameter("entityTypes", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = types });
+    }
+    if (!string.IsNullOrWhiteSpace(slug))
+    {
+        cmd.Parameters.AddWithValue("slug", slug.Trim().ToLowerInvariant());
+    }
+    if (!string.IsNullOrWhiteSpace(query))
+    {
+        cmd.Parameters.AddWithValue("query", query.Trim());
+    }
+
+    await using var reader = await cmd.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+        var metadata = JsonDocument.Parse(reader.GetString(12)).RootElement.Clone();
+        var citation = new RulesEntityCitationDto(
+            "rules",
+            reader.GetString(5),
+            reader.IsDBNull(10) ? null : reader.GetString(10),
+            reader.IsDBNull(11) ? null : reader.GetGuid(11).ToString(),
+            reader.IsDBNull(13) ? null : reader.GetGuid(13).ToString(),
+            reader.GetString(2),
+            reader.GetString(3),
+            metadata.TryGetProperty("category", out var category) && category.ValueKind == JsonValueKind.String ? category.GetString() : null,
+            reader.IsDBNull(9) ? null : reader.GetString(9),
+            reader.IsDBNull(14) ? null : reader.GetString(14),
+            reader.IsDBNull(15) ? null : reader.GetString(15),
+            reader.IsDBNull(16) ? null : reader.GetString(16),
+            reader.GetString(7),
+            "rules_entity");
+        entities.Add(new RulesEntityDto(
+            reader.GetGuid(0),
+            reader.GetGuid(1),
+            reader.GetString(2),
+            reader.GetString(3),
+            reader.GetString(4),
+            reader.GetString(5),
+            reader.GetString(6),
+            reader.GetString(7),
+            reader.GetString(8),
+            reader.IsDBNull(9) ? null : reader.GetString(9),
+            reader.IsDBNull(10) ? null : reader.GetString(10),
+            reader.IsDBNull(11) ? null : reader.GetGuid(11),
+            metadata,
+            citation,
+            reader.GetDateTime(17),
+            reader.GetDateTime(18)));
+    }
+    return entities;
+}
+
+static string[] NormalizeRuleEntityTypes(string? entityType)
+{
+    if (string.IsNullOrWhiteSpace(entityType))
+    {
+        return [];
+    }
+    return entityType
+        .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+        .Select(NormalizeToken)
+        .Where(value => value is "action" or "bonus_action" or "reaction" or "condition" or "rule_concept")
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+}
+
+static async Task<List<RulesMonsterDto>> LoadRulesMonsters(
+    NpgsqlDataSource db,
+    MonsterSearchQuery query,
+    string? slug,
+    int limit)
+{
+    var resolvedRuleset = string.IsNullOrWhiteSpace(query.Ruleset) ? "dnd5e" : query.Ruleset.Trim();
+    var resolvedVersion = string.IsNullOrWhiteSpace(query.Version) || string.Equals(query.Version.Trim(), "latest", StringComparison.OrdinalIgnoreCase)
+        ? null
+        : query.Version.Trim();
+    var sql = new StringBuilder("""
+        WITH selected_source AS (
+          SELECT id, ruleset, version, license_name, license_url, source_url
+          FROM rules_sources
+          WHERE ruleset = @ruleset
+            AND (@version IS NULL OR version = @version)
+          ORDER BY created_at DESC, version DESC
+          LIMIT 1
+        )
+        SELECT rm.id, rm.source_id, rm.ruleset, rm.version, rm.slug, rm.name, rm.size, rm.type, rm.subtype,
+               rm.alignment, rm.armor_class, rm.hit_points, rm.hit_dice, rm.speed, rm.ability_scores,
+               rm.saving_throws, rm.skills, rm.damage_vulnerabilities, rm.damage_resistances,
+               rm.damage_immunities, rm.condition_immunities, rm.senses, rm.languages,
+               rm.challenge_rating, rm.xp, rm.proficiency_bonus, rm.traits, rm.actions,
+               rm.reactions, rm.legendary_actions, rm.source_path, rm.source_chunk_id, rm.metadata,
+               rd.id AS document_id, ss.license_name, ss.license_url, ss.source_url, rm.created_at, rm.updated_at
+        FROM rules_monsters rm
+        JOIN selected_source ss ON ss.id = rm.source_id
+        LEFT JOIN rules_chunks rc ON rc.id = rm.source_chunk_id
+        LEFT JOIN rules_documents rd ON rd.id = rc.document_id
+        WHERE 1 = 1
+        """);
+    if (!string.IsNullOrWhiteSpace(slug))
+    {
+        sql.AppendLine("          AND rm.slug = @slug");
+    }
+    if (!string.IsNullOrWhiteSpace(query.Q))
+    {
+        sql.AppendLine("""
+          AND (
+            rm.name ILIKE ('%' || @query || '%')
+            OR rm.slug ILIKE ('%' || @query || '%')
+            OR rm.type ILIKE ('%' || @query || '%')
+            OR rm.subtype ILIKE ('%' || @query || '%')
+          )
+        """);
+    }
+    if (!string.IsNullOrWhiteSpace(query.Type))
+    {
+        sql.AppendLine("          AND lower(rm.type) = lower(@type)");
+    }
+    if (!string.IsNullOrWhiteSpace(query.Size))
+    {
+        sql.AppendLine("          AND lower(rm.size) = lower(@size)");
+    }
+    if (!string.IsNullOrWhiteSpace(query.ChallengeRatingMin))
+    {
+        sql.AppendLine("          AND monster_cr_sort_key(rm.challenge_rating) >= monster_cr_sort_key(@crMin)");
+    }
+    if (!string.IsNullOrWhiteSpace(query.ChallengeRatingMax))
+    {
+        sql.AppendLine("          AND monster_cr_sort_key(rm.challenge_rating) <= monster_cr_sort_key(@crMax)");
+    }
+    sql.AppendLine();
+    sql.AppendLine("""
+        ORDER BY monster_cr_sort_key(rm.challenge_rating), rm.name
+        LIMIT @limit
+        """);
+
+    var monsters = new List<RulesMonsterDto>();
+    await using var cmd = db.CreateCommand(sql.ToString());
+    cmd.Parameters.AddWithValue("ruleset", resolvedRuleset);
+    cmd.Parameters.Add(new NpgsqlParameter("version", NpgsqlDbType.Text) { Value = (object?)resolvedVersion ?? DBNull.Value });
+    cmd.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 200));
+    if (!string.IsNullOrWhiteSpace(slug))
+    {
+        cmd.Parameters.AddWithValue("slug", SlugFromName(slug));
+    }
+    if (!string.IsNullOrWhiteSpace(query.Q))
+    {
+        cmd.Parameters.AddWithValue("query", query.Q.Trim());
+    }
+    if (!string.IsNullOrWhiteSpace(query.Type))
+    {
+        cmd.Parameters.AddWithValue("type", query.Type.Trim());
+    }
+    if (!string.IsNullOrWhiteSpace(query.Size))
+    {
+        cmd.Parameters.AddWithValue("size", query.Size.Trim());
+    }
+    if (!string.IsNullOrWhiteSpace(query.ChallengeRatingMin))
+    {
+        cmd.Parameters.AddWithValue("crMin", query.ChallengeRatingMin.Trim());
+    }
+    if (!string.IsNullOrWhiteSpace(query.ChallengeRatingMax))
+    {
+        cmd.Parameters.AddWithValue("crMax", query.ChallengeRatingMax.Trim());
+    }
+
+    await using var reader = await cmd.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+        monsters.Add(ReadRulesMonster(reader));
+    }
+    return monsters;
+}
+
+static async Task<RulesMonsterDto?> LoadRulesMonster(NpgsqlDataSource db, string? slug, string? ruleset, string? version)
+{
+    if (string.IsNullOrWhiteSpace(slug))
+    {
+        return null;
+    }
+    var monsters = await LoadRulesMonsters(db, new MonsterSearchQuery(null, null, null, null, null, ruleset, version), slug, 1);
+    return monsters.Count == 0 ? null : monsters[0];
+}
+
+static RulesMonsterDto ReadRulesMonster(NpgsqlDataReader reader)
+{
+    var metadata = JsonDocument.Parse(reader.GetString(32)).RootElement.Clone();
+    var citation = new RulesMonsterCitationDto(
+        "rules",
+        reader.GetString(5),
+        MetadataText(metadata, "sourceHeading"),
+        reader.IsDBNull(31) ? null : reader.GetGuid(31).ToString(),
+        reader.IsDBNull(33) ? null : reader.GetGuid(33).ToString(),
+        reader.GetString(2),
+        reader.GetString(3),
+        MetadataText(metadata, "category"),
+        reader.IsDBNull(30) ? null : reader.GetString(30),
+        reader.IsDBNull(34) ? null : reader.GetString(34),
+        reader.IsDBNull(35) ? null : reader.GetString(35),
+        reader.IsDBNull(36) ? null : reader.GetString(36),
+        MonsterCitationSnippet(reader));
+    return new RulesMonsterDto(
+        reader.GetGuid(0),
+        reader.GetGuid(1),
+        reader.GetString(2),
+        reader.GetString(3),
+        reader.GetString(4),
+        reader.GetString(5),
+        reader.IsDBNull(6) ? null : reader.GetString(6),
+        reader.IsDBNull(7) ? null : reader.GetString(7),
+        reader.IsDBNull(8) ? null : reader.GetString(8),
+        reader.IsDBNull(9) ? null : reader.GetString(9),
+        reader.IsDBNull(10) ? null : reader.GetInt32(10),
+        reader.IsDBNull(11) ? null : reader.GetInt32(11),
+        reader.IsDBNull(12) ? null : reader.GetString(12),
+        JsonDocument.Parse(reader.GetString(13)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(14)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(15)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(16)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(17)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(18)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(19)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(20)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(21)).RootElement.Clone(),
+        reader.IsDBNull(22) ? null : reader.GetString(22),
+        reader.IsDBNull(23) ? null : reader.GetString(23),
+        reader.IsDBNull(24) ? null : reader.GetInt32(24),
+        reader.IsDBNull(25) ? null : reader.GetInt32(25),
+        JsonDocument.Parse(reader.GetString(26)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(27)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(28)).RootElement.Clone(),
+        JsonDocument.Parse(reader.GetString(29)).RootElement.Clone(),
+        reader.IsDBNull(30) ? null : reader.GetString(30),
+        reader.IsDBNull(31) ? null : reader.GetGuid(31),
+        metadata,
+        citation,
+        reader.GetDateTime(37),
+        reader.GetDateTime(38));
+}
+
+static string MonsterCitationSnippet(NpgsqlDataReader reader)
+{
+    var parts = new[]
+    {
+        reader.GetString(5),
+        reader.IsDBNull(10) ? null : $"AC {reader.GetInt32(10)}",
+        reader.IsDBNull(11) ? null : $"HP {reader.GetInt32(11)}",
+        reader.IsDBNull(23) ? null : $"CR {reader.GetString(23)}",
+        reader.IsDBNull(24) ? null : $"{reader.GetInt32(24)} XP"
+    }.Where(part => !string.IsNullOrWhiteSpace(part));
+    return string.Join(" | ", parts);
+}
+
 static async Task<CombatDto?> LoadActiveCombat(Guid campaignId, Guid? sessionId, string clientOwnerId, NpgsqlDataSource db)
 {
     const string sql = """
@@ -3517,7 +4308,8 @@ static async Task<List<CombatantDto>> LoadCombatants(Guid combatId, NpgsqlDataSo
 {
     const string sql = """
         SELECT id, combat_id, combatant_type, name, initiative, turn_order, hp_current, hp_max, temp_hp,
-               armor_class, conditions, concentrating, notes, source_type, source_id, source_metadata, created_at, updated_at
+               armor_class, conditions, concentrating, concentration_effect, concentration_status, concentration_ended_at,
+               death_save_successes, death_save_failures, death_save_state, notes, source_type, source_id, source_metadata, created_at, updated_at
         FROM combatants
         WHERE combat_id = @combatId
         ORDER BY initiative DESC NULLS LAST, turn_order ASC, created_at ASC
@@ -3545,16 +4337,22 @@ static CombatantDto ReadCombatant(NpgsqlDataReader reader) => new(
     reader.IsDBNull(7) ? null : reader.GetInt32(7),
     reader.IsDBNull(8) ? null : reader.GetInt32(8),
     reader.IsDBNull(9) ? null : reader.GetInt32(9),
-    ReadJsonStringArray(reader.GetString(10)),
+    ReadCombatConditions(reader.GetString(10)),
     reader.GetBoolean(11),
     reader.IsDBNull(12) ? null : reader.GetString(12),
-    reader.IsDBNull(13) ? null : reader.GetString(13),
-    reader.IsDBNull(14) ? null : reader.GetGuid(14),
-    JsonDocument.Parse(reader.GetString(15)).RootElement.Clone(),
-    reader.GetDateTime(16),
-    reader.GetDateTime(17));
+    reader.GetString(13),
+    reader.IsDBNull(14) ? null : reader.GetDateTime(14),
+    reader.IsDBNull(15) ? null : reader.GetInt32(15),
+    reader.IsDBNull(16) ? null : reader.GetInt32(16),
+    reader.IsDBNull(17) ? null : reader.GetString(17),
+    reader.IsDBNull(18) ? null : reader.GetString(18),
+    reader.IsDBNull(19) ? null : reader.GetString(19),
+    reader.IsDBNull(20) ? null : reader.GetGuid(20),
+    JsonDocument.Parse(reader.GetString(21)).RootElement.Clone(),
+    reader.GetDateTime(22),
+    reader.GetDateTime(23));
 
-static string[] ReadJsonStringArray(string json)
+static IReadOnlyList<CombatConditionDto> ReadCombatConditions(string json)
 {
     try
     {
@@ -3563,13 +4361,7 @@ static string[] ReadJsonStringArray(string json)
         {
             return [];
         }
-        return document.RootElement.EnumerateArray()
-            .Where(item => item.ValueKind == JsonValueKind.String)
-            .Select(item => item.GetString()?.Trim())
-            .Where(value => !string.IsNullOrWhiteSpace(value))
-            .Select(value => value!)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        return NormalizeCombatConditions(document.RootElement);
     }
     catch (JsonException)
     {
@@ -3889,6 +4681,23 @@ static int? JsonInt(JsonElement element, string[] names, int? fallback)
     return fallback;
 }
 
+static Guid? JsonGuid(JsonElement element, string[] names)
+{
+    if (element.ValueKind != JsonValueKind.Object)
+    {
+        return null;
+    }
+    foreach (var name in names)
+    {
+        if (element.TryGetProperty(name, out var property))
+        {
+            var value = property.ValueKind == JsonValueKind.String ? property.GetString() : property.ToString();
+            return Guid.TryParse(value, out var parsed) ? parsed : null;
+        }
+    }
+    return null;
+}
+
 static string? JsonText(JsonElement element, string[] names)
 {
     if (element.ValueKind != JsonValueKind.Object)
@@ -3926,9 +4735,20 @@ static void AddCombatantParameters(NpgsqlCommand cmd, CombatantWriteRequest requ
     cmd.Parameters.AddWithValue("armorClass", (object?)request.ArmorClass ?? DBNull.Value);
     cmd.Parameters.Add(new NpgsqlParameter("conditions", NpgsqlDbType.Jsonb)
     {
-        Value = JsonSerializer.Serialize(NormalizeConditions(request.Conditions))
+        Value = JsonSerializer.Serialize(request.Conditions is JsonElement conditions ? NormalizeCombatConditions(conditions) : [])
     });
-    cmd.Parameters.AddWithValue("concentrating", request.Concentrating ?? false);
+    var concentrating = request.Concentrating ?? false;
+    var concentrationStatus = NormalizeConcentrationStatus(request.ConcentrationStatus, concentrating);
+    cmd.Parameters.AddWithValue("concentrating", concentrating);
+    cmd.Parameters.AddWithValue("concentrationEffect", BlankToDbNull(request.ConcentrationEffect));
+    cmd.Parameters.AddWithValue("concentrationStatus", concentrationStatus);
+    cmd.Parameters.Add(new NpgsqlParameter("concentrationEndedAt", NpgsqlDbType.TimestampTz)
+    {
+        Value = concentrationStatus is "ended" or "broken" ? DateTimeOffset.UtcNow : DBNull.Value
+    });
+    cmd.Parameters.AddWithValue("deathSaveSuccesses", (object?)ClampDeathSaveCount(request.DeathSaveSuccesses) ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("deathSaveFailures", (object?)ClampDeathSaveCount(request.DeathSaveFailures) ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("deathSaveState", BlankToDbNull(NormalizeDeathSaveState(request.DeathSaveState, request.DeathSaveSuccesses, request.DeathSaveFailures)));
     cmd.Parameters.AddWithValue("notes", (object?)request.Notes?.Trim() ?? DBNull.Value);
     cmd.Parameters.AddWithValue("sourceType", (object?)request.SourceType?.Trim() ?? DBNull.Value);
     cmd.Parameters.AddWithValue("sourceId", (object?)request.SourceId ?? DBNull.Value);
@@ -3944,13 +4764,114 @@ static string NormalizeCombatantType(string? value)
     return normalized is "pc" or "npc" or "monster" ? normalized : "monster";
 }
 
-static string[] NormalizeConditions(string[]? values) =>
+static IReadOnlyList<CombatConditionDto> NormalizeCombatConditions(JsonElement element)
+{
+    if (element.ValueKind != JsonValueKind.Array)
+    {
+        return [];
+    }
+    var conditions = new List<CombatConditionDto>();
+    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    foreach (var item in element.EnumerateArray())
+    {
+        var condition = item.ValueKind switch
+        {
+            JsonValueKind.String => CombatConditionFromName(item.GetString()),
+            JsonValueKind.Object => CombatConditionFromObject(item),
+            _ => null
+        };
+        if (condition is null || !seen.Add(condition.Slug))
+        {
+            continue;
+        }
+        conditions.Add(condition);
+        if (conditions.Count >= 20)
+        {
+            break;
+        }
+    }
+    return conditions;
+}
+
+static IReadOnlyList<CombatConditionDto> NormalizeCombatConditionNames(string[]? values) =>
     values?
-        .Select(value => value.Trim())
-        .Where(value => !string.IsNullOrWhiteSpace(value))
-        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .Select(CombatConditionFromName)
+        .Where(condition => condition is not null)
+        .Select(condition => condition!)
+        .DistinctBy(condition => condition.Slug, StringComparer.OrdinalIgnoreCase)
         .Take(20)
         .ToArray() ?? [];
+
+static CombatConditionDto? CombatConditionFromName(string? value)
+{
+    var name = CompactText(value, 80);
+    if (string.IsNullOrWhiteSpace(name))
+    {
+        return null;
+    }
+    return new CombatConditionDto(SlugFromName(name), name, "dnd5e", "latest", null, null, null, null);
+}
+
+static CombatConditionDto? CombatConditionFromObject(JsonElement item)
+{
+    var name = JsonText(item, ["name", "label"]) ?? JsonText(item, ["slug"]);
+    var slug = JsonText(item, ["slug"]) ?? SlugFromName(name);
+    if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(slug))
+    {
+        return null;
+    }
+    name = string.IsNullOrWhiteSpace(name) ? SplitSlug(slug!) : CompactText(name, 80);
+    slug = SlugFromName(slug);
+    var ruleset = CompactText(JsonText(item, ["ruleset"]), 40);
+    var version = CompactText(JsonText(item, ["version"]), 40);
+    return new CombatConditionDto(
+        slug,
+        name!,
+        string.IsNullOrWhiteSpace(ruleset) ? "dnd5e" : ruleset,
+        string.IsNullOrWhiteSpace(version) ? "latest" : version,
+        CompactText(JsonText(item, ["duration"]), 120),
+        CompactText(JsonText(item, ["saveAbility"]), 40),
+        JsonInt(item, ["saveDc", "dc"], null),
+        CompactText(JsonText(item, ["notes"]), 240));
+}
+
+static string SlugFromName(string? value)
+{
+    var normalized = Regex.Replace(value?.Trim().ToLowerInvariant() ?? "", @"[^a-z0-9]+", "-").Trim('-');
+    return string.IsNullOrWhiteSpace(normalized) ? "condition" : normalized;
+}
+
+static string SplitSlug(string value) => Regex.Replace(value.Trim(), @"[-_]+", " ");
+
+static string NormalizeConcentrationStatus(string? value, bool concentrating)
+{
+    var normalized = NormalizeToken(value);
+    if (concentrating)
+    {
+        return "active";
+    }
+    return normalized is "ended" or "broken" ? normalized : "none";
+}
+
+static int? ClampDeathSaveCount(int? value) => value is null ? null : Math.Clamp(value.Value, 0, 3);
+
+static string? NormalizeDeathSaveState(string? value, int? successes, int? failures)
+{
+    var normalized = NormalizeToken(value);
+    if (normalized is "stable" or "dead" or "dying")
+    {
+        return normalized;
+    }
+    if (failures >= 3)
+    {
+        return "dead";
+    }
+    if (successes >= 3)
+    {
+        return "stable";
+    }
+    return successes is > 0 || failures is > 0 ? "dying" : null;
+}
 
 static string? ValidateCombatantInput(CombatantWriteRequest request)
 {
@@ -3969,6 +4890,18 @@ static string? ValidateCombatantInput(CombatantWriteRequest request)
     if (request.ArmorClass is < 0)
     {
         return "Armor class cannot be negative.";
+    }
+    if (request.DeathSaveSuccesses is < 0 or > 3 || request.DeathSaveFailures is < 0 or > 3)
+    {
+        return "Death save successes and failures must be between 0 and 3.";
+    }
+    if (!string.IsNullOrWhiteSpace(request.DeathSaveState) && NormalizeDeathSaveState(request.DeathSaveState, request.DeathSaveSuccesses, request.DeathSaveFailures) is null)
+    {
+        return "Death save state must be dying, stable, or dead.";
+    }
+    if (!string.IsNullOrWhiteSpace(request.ConcentrationStatus) && NormalizeConcentrationStatus(request.ConcentrationStatus, request.Concentrating ?? false) is not ("none" or "active" or "ended" or "broken"))
+    {
+        return "Concentration status must be none, active, ended, or broken.";
     }
     return null;
 }
@@ -4078,6 +5011,11 @@ static async Task<CombatDto> StartCombatFromEncounter(
             character.ArmorClass,
             character.Conditions,
             false,
+            null,
+            null,
+            character.DeathSaveSuccesses,
+            character.DeathSaveFailures,
+            null,
             character.Notes,
             "party_character",
             character.Id,
@@ -4128,10 +5066,12 @@ static async Task InsertEncounterCombatant(
     await using var cmd = new NpgsqlCommand("""
         INSERT INTO combatants
           (combat_id, combatant_type, name, initiative, turn_order, hp_current, hp_max, temp_hp,
-           armor_class, conditions, concentrating, notes, source_type, source_id, source_metadata)
+           armor_class, conditions, concentrating, concentration_effect, concentration_status,
+           death_save_successes, death_save_failures, death_save_state, notes, source_type, source_id, source_metadata)
         VALUES
           (@combatId, @combatantType, @name, @initiative, @turnOrder, @hpCurrent, @hpMax, @tempHp,
-           @armorClass, @conditions, @concentrating, @notes, @sourceType, @sourceId, @sourceMetadata)
+           @armorClass, @conditions, @concentrating, @concentrationEffect, @concentrationStatus,
+           @deathSaveSuccesses, @deathSaveFailures, @deathSaveState, @notes, @sourceType, @sourceId, @sourceMetadata)
         """, connection, transaction);
     cmd.Parameters.AddWithValue("combatId", combatId);
     cmd.Parameters.AddWithValue("combatantType", seed.CombatantType);
@@ -4142,8 +5082,13 @@ static async Task InsertEncounterCombatant(
     cmd.Parameters.AddWithValue("hpMax", (object?)seed.HpMax ?? DBNull.Value);
     cmd.Parameters.AddWithValue("tempHp", (object?)seed.TempHp ?? DBNull.Value);
     cmd.Parameters.AddWithValue("armorClass", (object?)seed.ArmorClass ?? DBNull.Value);
-    cmd.Parameters.Add(new NpgsqlParameter("conditions", NpgsqlDbType.Jsonb) { Value = JsonSerializer.Serialize(seed.Conditions) });
+    cmd.Parameters.Add(new NpgsqlParameter("conditions", NpgsqlDbType.Jsonb) { Value = JsonSerializer.Serialize(NormalizeCombatConditionNames(seed.Conditions)) });
     cmd.Parameters.AddWithValue("concentrating", seed.Concentrating);
+    cmd.Parameters.AddWithValue("concentrationEffect", BlankToDbNull(seed.ConcentrationEffect));
+    cmd.Parameters.AddWithValue("concentrationStatus", seed.Concentrating ? "active" : NormalizeConcentrationStatus(seed.ConcentrationStatus, false));
+    cmd.Parameters.AddWithValue("deathSaveSuccesses", (object?)ClampDeathSaveCount(seed.DeathSaveSuccesses) ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("deathSaveFailures", (object?)ClampDeathSaveCount(seed.DeathSaveFailures) ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("deathSaveState", BlankToDbNull(NormalizeDeathSaveState(seed.DeathSaveState, seed.DeathSaveSuccesses, seed.DeathSaveFailures)));
     cmd.Parameters.AddWithValue("notes", BlankToDbNull(seed.Notes));
     cmd.Parameters.AddWithValue("sourceType", (object?)seed.SourceType ?? DBNull.Value);
     cmd.Parameters.AddWithValue("sourceId", (object?)seed.SourceId ?? DBNull.Value);
@@ -4170,6 +5115,8 @@ static IReadOnlyList<EncounterCombatantSeed> ExpandEncounterMonsters(JsonElement
         var hpCurrent = JsonInt(monster, ["hpCurrent", "currentHp"], hpMax);
         var armorClass = JsonInt(monster, ["armorClass", "ac"], null);
         var notes = JsonText(monster, ["role", "notes", "tactics"]);
+        var sourceId = JsonGuid(monster, ["rulesMonsterId"]);
+        var sourceType = !string.IsNullOrWhiteSpace(JsonText(monster, ["monsterSlug"])) ? "rules_monster" : "encounter";
         for (var index = 1; index <= count; index++)
         {
             seeds.Add(new EncounterCombatantSeed(
@@ -4182,9 +5129,14 @@ static IReadOnlyList<EncounterCombatantSeed> ExpandEncounterMonsters(JsonElement
                 armorClass,
                 [],
                 false,
+                null,
+                null,
+                null,
+                null,
+                null,
                 notes,
-                "encounter",
-                encounterId,
+                sourceType,
+                sourceId ?? encounterId,
                 new
                 {
                     source = "encounter_start",
@@ -4196,6 +5148,79 @@ static IReadOnlyList<EncounterCombatantSeed> ExpandEncounterMonsters(JsonElement
         }
     }
     return seeds;
+}
+
+static string AppendEncounterMonster(JsonElement existingMonsters, RulesMonsterDto monster, AddMonsterToEncounterRequest request)
+{
+    var items = new List<JsonElement>();
+    if (existingMonsters.ValueKind == JsonValueKind.Array)
+    {
+        items.AddRange(existingMonsters.EnumerateArray().Select(item => item.Clone()));
+    }
+    var quantity = Math.Clamp(request.Quantity ?? 1, 1, 50);
+    var entry = EncounterMonsterSnapshot(monster, quantity, request.HpOverride, request.Notes);
+    items.Add(JsonDocument.Parse(JsonSerializer.Serialize(entry)).RootElement.Clone());
+    return JsonSerializer.Serialize(items);
+}
+
+static Dictionary<string, object?> EncounterMonsterSnapshot(RulesMonsterDto monster, int quantity, int? hpOverride, string? notes) =>
+    new()
+    {
+        ["monsterSlug"] = monster.Slug,
+        ["ruleset"] = monster.Ruleset,
+        ["version"] = monster.Version,
+        ["rulesMonsterId"] = monster.Id,
+        ["name"] = monster.Name,
+        ["displayName"] = monster.Name,
+        ["count"] = quantity,
+        ["quantity"] = quantity,
+        ["hp"] = hpOverride ?? monster.HitPoints,
+        ["hitPoints"] = hpOverride ?? monster.HitPoints,
+        ["armorClass"] = monster.ArmorClass,
+        ["challengeRating"] = monster.ChallengeRating,
+        ["cr"] = monster.ChallengeRating,
+        ["xp"] = monster.Xp,
+        ["type"] = monster.Type,
+        ["size"] = monster.Size,
+        ["notes"] = string.IsNullOrWhiteSpace(notes) ? null : notes.Trim(),
+        ["traits"] = monster.Traits,
+        ["actions"] = monster.Actions,
+        ["reactions"] = monster.Reactions,
+        ["legendaryActions"] = monster.LegendaryActions,
+        ["sourcePath"] = monster.SourcePath,
+        ["citation"] = monster.Citation
+    };
+
+static EncounterCombatantSeed MonsterCombatantSeed(RulesMonsterDto monster, int quantity, int index, AddMonsterToCombatRequest request)
+{
+    var hp = request.HpOverride ?? monster.HitPoints;
+    return new EncounterCombatantSeed(
+        "monster",
+        quantity == 1 ? monster.Name : $"{monster.Name} {index}",
+        request.Initiative,
+        hp,
+        hp,
+        null,
+        monster.ArmorClass,
+        [],
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        string.IsNullOrWhiteSpace(request.Notes) ? null : request.Notes.Trim(),
+        "rules_monster",
+        monster.Id,
+        new
+        {
+            source = "monster_library",
+            monsterSlug = monster.Slug,
+            monster.Ruleset,
+            monster.Version,
+            copiedAt = DateTimeOffset.UtcNow,
+            monster = EncounterMonsterSnapshot(monster, 1, request.HpOverride, request.Notes)
+        });
 }
 
 static async Task<CampaignMemoryDto> LoadCampaignMemory(Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
@@ -4226,6 +5251,384 @@ static async Task<CampaignMemoryDto> LoadCampaignMemory(Guid campaignId, string 
         """, campaignId, clientOwnerId, ReadHook);
 
     return new CampaignMemoryDto(npcs, quests, locations, encounters, events, hooks);
+}
+
+static async Task<List<ContinuityRecordDto>> LoadContinuityRecords(Guid campaignId, string clientOwnerId, NpgsqlDataSource db, bool includeArchived)
+{
+    var records = new List<ContinuityRecordDto>();
+    var sql = """
+        SELECT id, campaign_id, client_owner_id, type, title, body, status, occurred_at_text, session_id,
+               related_entity_type, related_entity_id, source_type, source_ref, confidence, tags, metadata,
+               created_at, updated_at, archived_at
+        FROM continuity_records
+        WHERE campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+        """;
+    if (!includeArchived)
+    {
+        sql += "\n          AND archived_at IS NULL\n          AND status <> 'archived'";
+    }
+    sql += """
+
+        ORDER BY
+          CASE status WHEN 'canon' THEN 0 WHEN 'proposed' THEN 1 WHEN 'contradicted' THEN 2 WHEN 'resolved' THEN 3 ELSE 4 END,
+          CASE type WHEN 'timeline_event' THEN 0 WHEN 'fact' THEN 1 WHEN 'retcon' THEN 2 WHEN 'hook' THEN 3 WHEN 'rumor' THEN 4 WHEN 'theory' THEN 5 WHEN 'faction_development' THEN 6 ELSE 7 END,
+          updated_at DESC,
+          created_at DESC
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+        records.Add(ReadContinuityRecord(reader));
+    }
+    return records;
+}
+
+static async Task<List<ContinuityRecordDto>> LoadContinuityContext(Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
+{
+    const string sql = """
+        SELECT id, campaign_id, client_owner_id, type, title, body, status, occurred_at_text, session_id,
+               related_entity_type, related_entity_id, source_type, source_ref, confidence, tags, metadata,
+               created_at, updated_at, archived_at
+        FROM continuity_records
+        WHERE campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+          AND archived_at IS NULL
+          AND (
+            status = 'canon'
+            OR type IN ('hook', 'rumor', 'theory', 'retcon', 'timeline_event')
+            OR status IN ('proposed', 'contradicted')
+          )
+        ORDER BY
+          CASE
+            WHEN status = 'canon' AND type = 'fact' THEN 0
+            WHEN status = 'canon' AND type = 'timeline_event' THEN 1
+            WHEN type = 'retcon' THEN 2
+            WHEN type = 'hook' AND status <> 'resolved' THEN 3
+            WHEN type IN ('rumor', 'theory') THEN 4
+            ELSE 5
+          END,
+          updated_at DESC,
+          created_at DESC
+        LIMIT 40
+        """;
+
+    var records = new List<ContinuityRecordDto>();
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+        records.Add(ReadContinuityRecord(reader));
+    }
+    return records;
+}
+
+static async Task<ContinuityRecordDto?> LoadContinuityRecord(Guid recordId, Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
+{
+    const string sql = """
+        SELECT id, campaign_id, client_owner_id, type, title, body, status, occurred_at_text, session_id,
+               related_entity_type, related_entity_id, source_type, source_ref, confidence, tags, metadata,
+               created_at, updated_at, archived_at
+        FROM continuity_records
+        WHERE id = @recordId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+        """;
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("recordId", recordId);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    return await reader.ReadAsync() ? ReadContinuityRecord(reader) : null;
+}
+
+static async Task<IResult> UpdateContinuityStatus(Guid campaignId, Guid recordId, string status, string? note, NpgsqlDataSource db, ICurrentClientService currentClient)
+{
+    if (!currentClient.TryGetClientId(out var clientOwnerId, out var clientError))
+    {
+        return Results.BadRequest(new { error = clientError });
+    }
+
+    var metadataSql = string.IsNullOrWhiteSpace(note)
+        ? "metadata"
+        : "metadata || jsonb_build_object('resolutionNote', @note)";
+    var archiveSql = status == "archived" ? "now()" : "archived_at";
+    var sql = $"""
+        UPDATE continuity_records
+        SET status = @status,
+            metadata = {metadataSql},
+            archived_at = {archiveSql}
+        WHERE id = @recordId
+          AND campaign_id = @campaignId
+          AND client_owner_id = @clientOwnerId
+        RETURNING id, campaign_id, client_owner_id, type, title, body, status, occurred_at_text, session_id,
+                  related_entity_type, related_entity_id, source_type, source_ref, confidence, tags, metadata,
+                  created_at, updated_at, archived_at
+        """;
+
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("recordId", recordId);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    cmd.Parameters.AddWithValue("status", status);
+    if (!string.IsNullOrWhiteSpace(note))
+    {
+        cmd.Parameters.AddWithValue("note", note.Trim());
+    }
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync())
+    {
+        return Results.NotFound(new { error = "Continuity record not found." });
+    }
+    var record = ReadContinuityRecord(reader);
+    return Results.Ok(new { id = record.Id, record });
+}
+
+static async Task<(string? Type, string? Error)> ValidateContinuityWrite(Guid campaignId, string clientOwnerId, SaveContinuityRecordRequest request, NpgsqlDataSource db)
+{
+    if (string.IsNullOrWhiteSpace(request.Title))
+    {
+        return (null, "title is required.");
+    }
+    if (string.IsNullOrWhiteSpace(request.Body))
+    {
+        return (null, "body is required.");
+    }
+    var type = NormalizeContinuityType(request.Type);
+    if (type is null)
+    {
+        return (null, ContinuityTypeError());
+    }
+    if (request.Status is not null && NormalizeContinuityStatus(request.Status) is null)
+    {
+        return (null, ContinuityStatusError());
+    }
+    if (request.SourceType is not null && NormalizeContinuitySourceType(request.SourceType) is null)
+    {
+        return (null, "sourceType must be manual, chat, session_summary, structured_card, or import.");
+    }
+    if (request.Confidence is < 0 or > 1)
+    {
+        return (null, "confidence must be between 0 and 1.");
+    }
+    if (request.SessionId is Guid sessionId && !await SessionBelongsToCampaignClient(sessionId, campaignId, clientOwnerId, db))
+    {
+        return (null, "sessionId must belong to this campaign and client.");
+    }
+    if (request.RelatedEntityId is Guid relatedEntityId)
+    {
+        var relatedType = NormalizeRelatedEntityType(request.RelatedEntityType);
+        if (relatedType is null)
+        {
+            return (null, "relatedEntityType is required when relatedEntityId is supplied.");
+        }
+        if (!await RelatedEntityBelongsToCampaignClient(relatedType, relatedEntityId, campaignId, clientOwnerId, db))
+        {
+            return (null, "relatedEntityId must belong to this campaign and client.");
+        }
+    }
+
+    return (type, null);
+}
+
+static void AddContinuityWriteParameters(NpgsqlCommand cmd, Guid campaignId, string clientOwnerId, SaveContinuityRecordRequest request, string type, string status, string sourceType, JsonElement metadata)
+{
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    cmd.Parameters.AddWithValue("type", type);
+    cmd.Parameters.AddWithValue("title", request.Title.Trim());
+    cmd.Parameters.AddWithValue("body", request.Body.Trim());
+    cmd.Parameters.AddWithValue("status", status);
+    cmd.Parameters.AddWithValue("occurredAtText", BlankToDbNull(request.OccurredAtText));
+    cmd.Parameters.Add(new NpgsqlParameter("sessionId", NpgsqlDbType.Uuid) { Value = (object?)request.SessionId ?? DBNull.Value });
+    cmd.Parameters.AddWithValue("relatedEntityType", BlankToDbNull(NormalizeRelatedEntityType(request.RelatedEntityType)));
+    cmd.Parameters.Add(new NpgsqlParameter("relatedEntityId", NpgsqlDbType.Uuid) { Value = (object?)request.RelatedEntityId ?? DBNull.Value });
+    cmd.Parameters.AddWithValue("sourceType", sourceType);
+    cmd.Parameters.AddWithValue("sourceRef", BlankToDbNull(request.SourceRef));
+    cmd.Parameters.Add(new NpgsqlParameter("confidence", NpgsqlDbType.Numeric) { Value = (object?)request.Confidence ?? DBNull.Value });
+    cmd.Parameters.AddWithValue("tags", NormalizeTags(request.Tags));
+    cmd.Parameters.Add(new NpgsqlParameter("metadata", NpgsqlDbType.Jsonb) { Value = JsonSerializer.Serialize(metadata) });
+}
+
+static async Task<bool> RelatedEntityBelongsToCampaignClient(string relatedEntityType, Guid relatedEntityId, Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
+{
+    var table = relatedEntityType switch
+    {
+        "npc" => "npcs",
+        "quest" => "quests",
+        "location" => "locations",
+        "encounter" => "encounters",
+        "hook" => "hooks",
+        "party_character" => "party_characters",
+        "session" => "sessions",
+        _ => null
+    };
+    if (table is null)
+    {
+        return false;
+    }
+
+    var archivedFilter = table is "encounters" or "party_characters" ? " AND archived_at IS NULL" : "";
+    var sql = $"SELECT EXISTS (SELECT 1 FROM {table} WHERE id = @relatedEntityId AND campaign_id = @campaignId AND client_owner_id = @clientOwnerId{archivedFilter})";
+    await using var cmd = db.CreateCommand(sql);
+    cmd.Parameters.AddWithValue("relatedEntityId", relatedEntityId);
+    cmd.Parameters.AddWithValue("campaignId", campaignId);
+    cmd.Parameters.AddWithValue("clientOwnerId", clientOwnerId);
+    return (bool)(await cmd.ExecuteScalarAsync() ?? false);
+}
+
+static JsonElement MergeContinuityMetadata(JsonElement? metadata, string clientOwnerId)
+{
+    var values = new Dictionary<string, object?> { ["clientOwnerId"] = clientOwnerId };
+    if (metadata is JsonElement element && element.ValueKind == JsonValueKind.Object)
+    {
+        foreach (var property in element.EnumerateObject())
+        {
+            if (property.NameEquals("clientOwnerId"))
+            {
+                continue;
+            }
+            values[property.Name] = property.Value.Clone();
+        }
+    }
+    return JsonDocument.Parse(JsonSerializer.Serialize(values)).RootElement.Clone();
+}
+
+static string? NormalizeContinuityType(string? value)
+{
+    var normalized = NormalizeToken(value);
+    return normalized is "fact" or "timeline_event" or "hook" or "rumor" or "theory" or "faction_development" or "retcon" or "contradiction"
+        ? normalized
+        : null;
+}
+
+static string? NormalizeContinuityStatus(string? value)
+{
+    var normalized = NormalizeToken(value);
+    return normalized is "proposed" or "canon" or "contradicted" or "resolved" or "archived" ? normalized : null;
+}
+
+static string? NormalizeContinuitySourceType(string? value)
+{
+    var normalized = NormalizeToken(value);
+    return normalized is "manual" or "chat" or "session_summary" or "structured_card" or "import" ? normalized : null;
+}
+
+static string? NormalizeRelatedEntityType(string? value)
+{
+    var normalized = NormalizeToken(value);
+    return string.IsNullOrWhiteSpace(normalized) ? null : normalized;
+}
+
+static string NormalizeToken(string? value) => Regex.Replace(value?.Trim().ToLowerInvariant() ?? "", @"[\s-]+", "_");
+
+static string[] NormalizeTags(string[]? tags) =>
+    (tags ?? [])
+        .Select(tag => Regex.Replace(tag.Trim().ToLowerInvariant(), @"\s+", " "))
+        .Where(tag => !string.IsNullOrWhiteSpace(tag))
+        .Distinct()
+        .Take(20)
+        .ToArray();
+
+static string ContinuityTypeError() => "type must be fact, timeline_event, hook, rumor, theory, faction_development, retcon, or contradiction.";
+static string ContinuityStatusError() => "status must be proposed, canon, contradicted, resolved, or archived.";
+
+static IReadOnlyList<ContinuityWarningDto> CheckContinuity(string textToCheck, IReadOnlyList<ContinuityRecordDto> records)
+{
+    var warnings = new List<ContinuityWarningDto>();
+    var proposalTokens = SignificantContinuityTokens(textToCheck);
+    var proposalDates = ContinuityDateTokens(textToCheck);
+    var proposalLower = textToCheck.ToLowerInvariant();
+    var selectedRecords = records
+        .Where(record => record.ArchivedAt is null && record.Status != "archived")
+        .Take(120)
+        .ToList();
+
+    foreach (var record in selectedRecords)
+    {
+        var recordText = $"{record.Title} {record.Body} {record.OccurredAtText} {string.Join(" ", record.Tags)}";
+        var recordTokens = SignificantContinuityTokens(recordText);
+        var overlap = proposalTokens.Intersect(recordTokens).Take(8).ToArray();
+        var hasTitleMatch = !string.IsNullOrWhiteSpace(record.Title) && proposalLower.Contains(record.Title.ToLowerInvariant());
+        if (!hasTitleMatch && overlap.Length < 2)
+        {
+            continue;
+        }
+
+        var recordDates = ContinuityDateTokens(recordText);
+        var dateOverlap = proposalDates.Intersect(recordDates).ToArray();
+        var severity = record.Status == "canon" ? "info" : "warning";
+        var reason = record.Status == "canon"
+            ? "Shares names or terms with established canon. Treat this record as higher authority than ordinary memory."
+            : $"Shares names or terms with a {record.Status} {record.Type.Replace("_", " ")} record.";
+
+        if (record.Status == "canon" && LooksContradictory(textToCheck, record.Body))
+        {
+            severity = "conflict";
+            reason = "The proposed text appears to negate, reverse, kill/revive, or reorder something already marked canon.";
+        }
+        else if (dateOverlap.Length > 0 && record.Status == "canon")
+        {
+            severity = "warning";
+            reason = $"Mentions the same timing marker ({string.Join(", ", dateOverlap)}) as an established canon record.";
+        }
+        else if (record.Type is "rumor" or "theory" && record.Status != "canon")
+        {
+            reason = "Matches an unresolved rumor or player theory. Keep it distinct from confirmed canon unless the DM canonizes it.";
+        }
+
+        warnings.Add(new ContinuityWarningDto(severity, reason, overlap, dateOverlap, record));
+    }
+
+    if (!warnings.Any(warning => warning.Severity == "conflict"))
+    {
+        warnings.Insert(0, new ContinuityWarningDto(
+            "info",
+            "No direct contradiction was detected by deterministic title, keyword, status, or timing checks.",
+            [],
+            [],
+            null));
+    }
+
+    return warnings
+        .OrderBy(warning => warning.Severity == "conflict" ? 0 : warning.Severity == "warning" ? 1 : 2)
+        .Take(12)
+        .ToArray();
+}
+
+static HashSet<string> SignificantContinuityTokens(string value)
+{
+    var stop = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "about", "after", "again", "before", "being", "could", "from", "have", "into", "near", "that", "their", "there", "this", "what", "when", "where", "with", "would", "party", "session", "campaign"
+    };
+    return Regex.Matches(value.ToLowerInvariant(), @"[a-z][a-z0-9']{2,}")
+        .Select(match => match.Value.Trim('\''))
+        .Where(token => token.Length >= 4 && !stop.Contains(token))
+        .Take(80)
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+}
+
+static HashSet<string> ContinuityDateTokens(string value) =>
+    Regex.Matches(value.ToLowerInvariant(), @"\b(?:session\s+\d+|\d+(?:st|nd|rd|th)\s+of\s+[a-z]+|before\s+the\s+[a-z][a-z ]{2,24}|after\s+the\s+[a-z][a-z ]{2,24}|next\s+new\s+moon)\b")
+        .Select(match => Regex.Replace(match.Value.Trim(), @"\s+", " "))
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+static bool LooksContradictory(string proposed, string canon)
+{
+    var proposedLower = proposed.ToLowerInvariant();
+    var canonLower = canon.ToLowerInvariant();
+    var negates = Regex.IsMatch(proposedLower, @"\b(no longer|never|not|instead|actually|retcon|contradict|false|wrong)\b");
+    var lifeConflict = (Regex.IsMatch(proposedLower, @"\b(dead|killed|dies|death)\b") && Regex.IsMatch(canonLower, @"\b(alive|escaped|survived|met|spoke)\b"))
+        || (Regex.IsMatch(proposedLower, @"\b(alive|survived|returns|revived)\b") && Regex.IsMatch(canonLower, @"\b(dead|killed|died|death)\b"));
+    var timingConflict = Regex.IsMatch(proposedLower, @"\b(before|after)\b") && Regex.IsMatch(canonLower, @"\b(before|after|session\s+\d+)\b");
+    return negates || lifeConflict || timingConflict;
 }
 
 static async Task<PartyCharacterDto?> LoadPartyCharacter(Guid characterId, Guid campaignId, string clientOwnerId, NpgsqlDataSource db)
@@ -5312,6 +6715,27 @@ static HookDto ReadHook(NpgsqlDataReader reader) => new(
     reader.GetDateTime(10),
     reader.GetDateTime(11));
 
+static ContinuityRecordDto ReadContinuityRecord(NpgsqlDataReader reader) => new(
+    reader.GetGuid(0),
+    reader.GetGuid(1),
+    reader.GetString(2),
+    reader.GetString(3),
+    reader.GetString(4),
+    reader.GetString(5),
+    reader.GetString(6),
+    reader.IsDBNull(7) ? null : reader.GetString(7),
+    reader.IsDBNull(8) ? null : reader.GetGuid(8),
+    reader.IsDBNull(9) ? null : reader.GetString(9),
+    reader.IsDBNull(10) ? null : reader.GetGuid(10),
+    reader.GetString(11),
+    reader.IsDBNull(12) ? null : reader.GetString(12),
+    reader.IsDBNull(13) ? null : Convert.ToDouble(reader.GetDecimal(13)),
+    reader.IsDBNull(14) ? [] : reader.GetFieldValue<string[]>(14),
+    JsonDocument.Parse(reader.GetString(15)).RootElement.Clone(),
+    reader.GetDateTime(16),
+    reader.GetDateTime(17),
+    reader.IsDBNull(18) ? null : reader.GetDateTime(18));
+
 static async Task<Guid> CreateConversation(Guid campaignId, string firstMessage, NpgsqlDataSource db)
 {
     const string sql = """
@@ -5777,14 +7201,30 @@ public record CombatantDto(
     int? HpMax,
     int? TempHp,
     int? ArmorClass,
-    string[] Conditions,
+    IReadOnlyList<CombatConditionDto> Conditions,
     bool Concentrating,
+    string? ConcentrationEffect,
+    string ConcentrationStatus,
+    DateTime? ConcentrationEndedAt,
+    int? DeathSaveSuccesses,
+    int? DeathSaveFailures,
+    string? DeathSaveState,
     string? Notes,
     string? SourceType,
     Guid? SourceId,
     JsonElement SourceMetadata,
     DateTime CreatedAt,
     DateTime UpdatedAt);
+
+public record CombatConditionDto(
+    string Slug,
+    string Name,
+    string? Ruleset,
+    string? Version,
+    string? Duration,
+    string? SaveAbility,
+    int? SaveDc,
+    string? Notes);
 
 public record MemoryEventDto(
     Guid Id,
@@ -5809,6 +7249,55 @@ public record HookDto(
     JsonElement Metadata,
     DateTime CreatedAt,
     DateTime UpdatedAt);
+
+public record ContinuityRecordDto(
+    Guid Id,
+    Guid CampaignId,
+    string ClientOwnerId,
+    string Type,
+    string Title,
+    string Body,
+    string Status,
+    string? OccurredAtText,
+    Guid? SessionId,
+    string? RelatedEntityType,
+    Guid? RelatedEntityId,
+    string SourceType,
+    string? SourceRef,
+    double? Confidence,
+    string[] Tags,
+    JsonElement Metadata,
+    DateTime CreatedAt,
+    DateTime UpdatedAt,
+    DateTime? ArchivedAt);
+
+public record SaveContinuityRecordRequest(
+    string Type,
+    string Title,
+    string Body,
+    string? Status,
+    string? OccurredAtText,
+    Guid? SessionId,
+    string? RelatedEntityType,
+    Guid? RelatedEntityId,
+    string? SourceType,
+    string? SourceRef,
+    double? Confidence,
+    string[]? Tags,
+    JsonElement? Metadata);
+
+public record ResolveContinuityRecordRequest(string? Note);
+
+public record ContinuityCheckRequest(string? Text, Guid[]? RecordIds);
+
+public record ContinuityCheckResponse(string Text, IReadOnlyList<ContinuityWarningDto> Warnings);
+
+public record ContinuityWarningDto(
+    string Severity,
+    string Reason,
+    string[] MatchedTerms,
+    string[] MatchedDates,
+    ContinuityRecordDto? Record);
 
 public record ChatRequest(
     Guid CampaignId,
@@ -5954,6 +7443,11 @@ public record EncounterCombatantSeed(
     int? ArmorClass,
     string[] Conditions,
     bool Concentrating,
+    string? ConcentrationEffect,
+    string? ConcentrationStatus,
+    int? DeathSaveSuccesses,
+    int? DeathSaveFailures,
+    string? DeathSaveState,
     string? Notes,
     string? SourceType,
     Guid? SourceId,
@@ -5968,8 +7462,13 @@ public interface CombatantWriteRequest
     int? HpMax { get; }
     int? TempHp { get; }
     int? ArmorClass { get; }
-    string[]? Conditions { get; }
+    JsonElement? Conditions { get; }
     bool? Concentrating { get; }
+    string? ConcentrationEffect { get; }
+    string? ConcentrationStatus { get; }
+    int? DeathSaveSuccesses { get; }
+    int? DeathSaveFailures { get; }
+    string? DeathSaveState { get; }
     string? Notes { get; }
     string? SourceType { get; }
     Guid? SourceId { get; }
@@ -5984,8 +7483,13 @@ public record SaveCombatantRequest(
     int? HpMax,
     int? TempHp,
     int? ArmorClass,
-    string[]? Conditions,
+    JsonElement? Conditions,
     bool? Concentrating,
+    string? ConcentrationEffect,
+    string? ConcentrationStatus,
+    int? DeathSaveSuccesses,
+    int? DeathSaveFailures,
+    string? DeathSaveState,
     string? Notes,
     string? SourceType,
     Guid? SourceId,
@@ -6009,7 +7513,8 @@ public record AiWorkerChatRequest(
     CampaignDto Campaign,
     IReadOnlyList<PartyCharacterDto> Party,
     SessionDto? Session,
-    CombatDto? ActiveCombat);
+    CombatDto? ActiveCombat,
+    IReadOnlyList<ContinuityRecordDto> Continuity);
 
 public record AiWorkerPromptSuggestionRequest(
     Guid CampaignId,
@@ -6089,8 +7594,124 @@ public record RulesIngestResponse(
     int DocumentCount,
     int ChunkCount,
     int ChangedDocumentCount,
+    int EntityCount,
+    int MonsterCount,
     string EmbeddingModel,
     bool MockEmbeddings);
+
+public record RulesEntityDto(
+    Guid Id,
+    Guid SourceId,
+    string Ruleset,
+    string Version,
+    string EntityType,
+    string Name,
+    string Slug,
+    string Summary,
+    string Body,
+    string? SourcePath,
+    string? SourceHeading,
+    Guid? SourceChunkId,
+    JsonElement Metadata,
+    RulesEntityCitationDto Citation,
+    DateTime CreatedAt,
+    DateTime UpdatedAt);
+
+public record RulesEntityCitationDto(
+    string Source,
+    string Title,
+    string? Heading,
+    string? ChunkId,
+    string? DocumentId,
+    string Ruleset,
+    string Version,
+    string? Category,
+    string? Path,
+    string? LicenseName,
+    string? LicenseUrl,
+    string? SourceUrl,
+    string Snippet,
+    string CitationType);
+
+public record MonsterSearchQuery(
+    string? Q,
+    string? ChallengeRatingMin,
+    string? ChallengeRatingMax,
+    string? Type,
+    string? Size,
+    string? Ruleset,
+    string? Version);
+
+public record RulesMonsterDto(
+    Guid Id,
+    Guid SourceId,
+    string Ruleset,
+    string Version,
+    string Slug,
+    string Name,
+    string? Size,
+    string? Type,
+    string? Subtype,
+    string? Alignment,
+    int? ArmorClass,
+    int? HitPoints,
+    string? HitDice,
+    JsonElement Speed,
+    JsonElement AbilityScores,
+    JsonElement SavingThrows,
+    JsonElement Skills,
+    JsonElement DamageVulnerabilities,
+    JsonElement DamageResistances,
+    JsonElement DamageImmunities,
+    JsonElement ConditionImmunities,
+    JsonElement Senses,
+    string? Languages,
+    string? ChallengeRating,
+    int? Xp,
+    int? ProficiencyBonus,
+    JsonElement Traits,
+    JsonElement Actions,
+    JsonElement Reactions,
+    JsonElement LegendaryActions,
+    string? SourcePath,
+    Guid? SourceChunkId,
+    JsonElement Metadata,
+    RulesMonsterCitationDto Citation,
+    DateTime CreatedAt,
+    DateTime UpdatedAt);
+
+public record RulesMonsterCitationDto(
+    string Source,
+    string Title,
+    string? Heading,
+    string? ChunkId,
+    string? DocumentId,
+    string Ruleset,
+    string Version,
+    string? Category,
+    string? Path,
+    string? LicenseName,
+    string? LicenseUrl,
+    string? SourceUrl,
+    string Snippet,
+    string CitationType = "rules_monster");
+
+public record AddMonsterToEncounterRequest(
+    string MonsterSlug,
+    string? Ruleset,
+    string? Version,
+    int? Quantity,
+    int? HpOverride,
+    string? Notes);
+
+public record AddMonsterToCombatRequest(
+    string MonsterSlug,
+    string? Ruleset,
+    string? Version,
+    int? Quantity,
+    int? HpOverride,
+    int? Initiative,
+    string? Notes);
 
 public record RulesSearchRequest(
     string Query,

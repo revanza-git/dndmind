@@ -11,6 +11,10 @@ import {
   Combat,
   Combatant,
   CombatantInput,
+  ContinuityCheckResponse,
+  ContinuityRecord,
+  ContinuityRecordInput,
+  ContinuityRecordType,
   EncounterPlan,
   EncounterPlanInput,
   HookStatus,
@@ -20,15 +24,23 @@ import {
   PartyCharacterEvent,
   PartyCharacterInput,
   PromptSuggestionMode,
+  RuleEntity,
+  RuleMonster,
   RulesSearchMatch,
   Session,
   StructuredOutput,
   SuggestedAction,
   ToolCall,
   addCombatant,
+  addMonsterToCombat,
+  addMonsterToEncounter,
   archiveCampaign,
+  archiveContinuityRecord,
+  canonizeContinuityRecord,
+  checkContinuity,
   clearSessionMemory,
   createCampaign,
+  createContinuityRecord,
   createEncounter,
   createPartyCharacter,
   createPartyCharacterEvent,
@@ -47,9 +59,12 @@ import {
   getCampaignMemory,
   getArchivedCampaigns,
   getCampaigns,
+  getContinuityRecords,
   getDocuments,
   getEncounters,
   getParty,
+  getRuleActions,
+  getRuleConditions,
   getPartyCharacterEvents,
   getRecentPartyEvents,
   getSessions,
@@ -63,8 +78,10 @@ import {
   saveNpc,
   saveQuest,
   sendChat,
+  searchMonsters,
   searchRules,
   restoreCampaign,
+  resolveContinuityRecord,
   startCombat,
   startEncounterCombat,
   summarizeSession,
@@ -73,6 +90,7 @@ import {
   updatePartyCharacterLevel,
   updateCampaign,
   updateCombatant,
+  updateContinuityRecord,
   updateEncounter,
   updateHook,
   updateSession,
@@ -106,6 +124,7 @@ const quickPrompts = [
 ];
 const navigationItems = [
   { label: "Command", targetId: "command-center" },
+  { label: "Continuity", targetId: "campaign-continuity" },
   { label: "Campaign Memory", targetId: "campaign-memory" },
   { label: "Campaign Knowledge", targetId: "rules-library" },
   { label: "Combat", targetId: "combat" },
@@ -137,6 +156,23 @@ const diceExpressionPattern = /^\s*(\d{1,2})d(\d{1,4})([+-]\d{1,4})?\s*$/i;
 const diceExamples = ["1d20", "2d6+3", "4d8-1"];
 const combatConditions = ["blinded", "charmed", "deafened", "frightened", "grappled", "incapacitated", "invisible", "paralyzed", "poisoned", "prone", "restrained", "stunned", "unconscious"];
 const emptyCampaignMemory: CampaignMemory = { npcs: [], quests: [], locations: [], encounters: [], events: [], hooks: [] };
+const continuityTypeOptions: Array<{ value: ContinuityRecordType; label: string }> = [
+  { value: "fact", label: "Fact" },
+  { value: "timeline_event", label: "Timeline" },
+  { value: "hook", label: "Hook" },
+  { value: "rumor", label: "Rumor" },
+  { value: "theory", label: "Theory" },
+  { value: "faction_development", label: "Faction" },
+  { value: "retcon", label: "Retcon" },
+  { value: "contradiction", label: "Warning" }
+];
+const emptyContinuityForm: ContinuityFormState = {
+  type: "fact",
+  title: "",
+  body: "",
+  occurredAtText: "",
+  tags: ""
+};
 const preparedScenePrompt =
   "Create a table-ready next scene for this campaign. Use saved campaign memory, active session notes, party details, unresolved hooks, and the campaign tone. Include scene premise, opening narration, NPCs or factions involved, conflict, clues, encounter beats, scaling options, rewards, and suggested follow-up actions. Do not invent over saved facts; cite campaign memory when used.";
 
@@ -248,6 +284,14 @@ type CampaignFormState = {
   systemTone: string;
 };
 
+type ContinuityFormState = {
+  type: ContinuityRecordType;
+  title: string;
+  body: string;
+  occurredAtText: string;
+  tags: string;
+};
+
 type MemoryItemKind = "npc" | "quest" | "location" | "hook";
 
 const emptyCampaignForm: CampaignFormState = {
@@ -290,6 +334,18 @@ export default function Home() {
   const [memory, setMemory] = useState<CampaignMemory>(emptyCampaignMemory);
   const [isLoadingMemory, setIsLoadingMemory] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [continuityRecords, setContinuityRecords] = useState<ContinuityRecord[]>([]);
+  const [isLoadingContinuity, setIsLoadingContinuity] = useState(false);
+  const [continuityStatus, setContinuityStatus] = useState<string | null>(null);
+  const [continuityError, setContinuityError] = useState<string | null>(null);
+  const [continuitySearch, setContinuitySearch] = useState("");
+  const [continuityForm, setContinuityForm] = useState<ContinuityFormState>(emptyContinuityForm);
+  const [editingContinuityRecord, setEditingContinuityRecord] = useState<ContinuityRecord | null>(null);
+  const [continuityCheckText, setContinuityCheckText] = useState("");
+  const [continuityCheck, setContinuityCheck] = useState<ContinuityCheckResponse | null>(null);
+  const [isSavingContinuity, setIsSavingContinuity] = useState(false);
+  const [updatingContinuityId, setUpdatingContinuityId] = useState<string | null>(null);
+  const [isCheckingContinuity, setIsCheckingContinuity] = useState(false);
   const [mode, setMode] = useState("Auto");
   const [context, setContext] = useState<ChatContext>({
     useRules: true,
@@ -308,6 +364,17 @@ export default function Home() {
   const [documentFileName, setDocumentFileName] = useState<string | null>(null);
   const [rulesQuery, setRulesQuery] = useState("advantage");
   const [rulesResults, setRulesResults] = useState<RulesSearchMatch[]>([]);
+  const [ruleActions, setRuleActions] = useState<RuleEntity[]>([]);
+  const [ruleConditions, setRuleConditions] = useState<RuleEntity[]>([]);
+  const [monsterQuery, setMonsterQuery] = useState("");
+  const [monsterTypeFilter, setMonsterTypeFilter] = useState("");
+  const [monsterSizeFilter, setMonsterSizeFilter] = useState("");
+  const [monsterCrMin, setMonsterCrMin] = useState("");
+  const [monsterCrMax, setMonsterCrMax] = useState("");
+  const [monsterResults, setMonsterResults] = useState<RuleMonster[]>([]);
+  const [selectedMonster, setSelectedMonster] = useState<RuleMonster | null>(null);
+  const [monsterStatus, setMonsterStatus] = useState<string | null>(null);
+  const [isSearchingMonsters, setIsSearchingMonsters] = useState(false);
   const [rulesSearchStatus, setRulesSearchStatus] = useState<string | null>(null);
   const [isSearchingRules, setIsSearchingRules] = useState(false);
   const [diceExpression, setDiceExpression] = useState("1d20+5");
@@ -372,6 +439,29 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    Promise.all([getRuleActions(), getRuleConditions()])
+      .then(([actions, conditions]) => {
+        setRuleActions(actions);
+        setRuleConditions(conditions);
+      })
+      .catch(() => {
+        setRuleActions([]);
+        setRuleConditions([]);
+      });
+  }, []);
+
+  useEffect(() => {
+    searchMonsters()
+      .then((monsters) => {
+        setMonsterResults(monsters);
+        setSelectedMonster(monsters[0] ?? null);
+      })
+      .catch(() => {
+        setMonsterResults([]);
+      });
+  }, []);
+
+  useEffect(() => {
     Promise.all([getCampaigns(), getArchivedCampaigns()])
       .then(([items, archivedItems]) => {
         setCampaigns(items);
@@ -410,12 +500,22 @@ export default function Home() {
         setMemory(emptyCampaignMemory);
         setIsLoadingMemory(false);
         setMemoryError(null);
+        setContinuityRecords([]);
+        setIsLoadingContinuity(false);
+        setContinuityStatus(null);
+        setContinuityError(null);
+        setContinuityForm(emptyContinuityForm);
+        setEditingContinuityRecord(null);
+        setContinuityCheck(null);
+        setContinuityCheckText("");
       }
       return;
     }
 
     setIsLoadingMemory(true);
+    setIsLoadingContinuity(true);
     setMemoryError(null);
+    setContinuityError(null);
     getParty(campaignId)
       .then(setParty)
       .catch((err: Error) => setError(err.message));
@@ -440,6 +540,16 @@ export default function Home() {
         setError(err.message);
       })
       .finally(() => setIsLoadingMemory(false));
+    getContinuityRecords(campaignId)
+      .then((records) => {
+        setContinuityRecords(records);
+        setContinuityError(null);
+      })
+      .catch((err: Error) => {
+        setContinuityError(err.message);
+        setError(err.message);
+      })
+      .finally(() => setIsLoadingContinuity(false));
     getSessions(campaignId)
       .then((items) => {
         setSessions(items);
@@ -829,6 +939,80 @@ export default function Home() {
     }
   }
 
+  async function handleMonsterSearch(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault();
+    setIsSearchingMonsters(true);
+    setMonsterStatus(null);
+    try {
+      const monsters = await searchMonsters({
+        q: monsterQuery.trim() || null,
+        type: monsterTypeFilter.trim() || null,
+        size: monsterSizeFilter.trim() || null,
+        challengeRatingMin: monsterCrMin.trim() || null,
+        challengeRatingMax: monsterCrMax.trim() || null
+      });
+      setMonsterResults(monsters);
+      setSelectedMonster(monsters[0] ?? null);
+      setMonsterStatus(monsters.length === 0 ? "No SRD monsters matched those filters." : `${monsters.length} SRD monster${monsters.length === 1 ? "" : "s"} found.`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "DNDMind could not search SRD monsters. Please try again.";
+      setMonsterStatus(message);
+      setError(message);
+    } finally {
+      setIsSearchingMonsters(false);
+    }
+  }
+
+  async function handleAddMonsterToEncounter(monster: RuleMonster, quantity: number) {
+    if (!campaignId || !editingEncounter) {
+      setMonsterStatus("Open an encounter plan before adding a monster.");
+      return;
+    }
+    setIsSavingEncounter(true);
+    setMonsterStatus(null);
+    try {
+      const updated = await addMonsterToEncounter(campaignId, editingEncounter.id, {
+        monsterSlug: monster.slug,
+        ruleset: monster.ruleset,
+        version: monster.version,
+        quantity
+      });
+      setEditingEncounter(updated);
+      setEncounters(await getEncounters(campaignId));
+      setMonsterStatus(`${monster.name} added to ${updated.title}.`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "DNDMind could not add that monster to the encounter.";
+      setMonsterStatus(message);
+      setError(message);
+    } finally {
+      setIsSavingEncounter(false);
+    }
+  }
+
+  async function handleAddMonsterToCombat(monster: RuleMonster, quantity: number) {
+    if (!campaignId || !combat) {
+      setMonsterStatus("Start or load active combat before adding a monster.");
+      return;
+    }
+    setIsSavingCombat(true);
+    setMonsterStatus(null);
+    try {
+      setCombat(await addMonsterToCombat(campaignId, combat.id, {
+        monsterSlug: monster.slug,
+        ruleset: monster.ruleset,
+        version: monster.version,
+        quantity
+      }));
+      setMonsterStatus(`${monster.name} added to active combat.`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "DNDMind could not add that monster to combat.";
+      setMonsterStatus(message);
+      setError(message);
+    } finally {
+      setIsSavingCombat(false);
+    }
+  }
+
   function handleUseRulesResult(result: RulesSearchMatch) {
     const citationLabel = [result.title, result.heading].filter(Boolean).join(" - ");
     setMode("Rules");
@@ -1035,6 +1219,155 @@ export default function Home() {
     } finally {
       setUpdatingHookId(null);
     }
+  }
+
+  async function refreshContinuity() {
+    if (!campaignId) {
+      return;
+    }
+    const records = await getContinuityRecords(campaignId);
+    setContinuityRecords(records);
+    setContinuityError(null);
+  }
+
+  function startEditingContinuity(record: ContinuityRecord) {
+    setEditingContinuityRecord(record);
+    setContinuityForm({
+      type: record.type,
+      title: record.title,
+      body: record.body,
+      occurredAtText: record.occurredAtText ?? "",
+      tags: record.tags.join(", ")
+    });
+    setContinuityStatus(null);
+  }
+
+  function cancelEditingContinuity() {
+    setEditingContinuityRecord(null);
+    setContinuityForm(emptyContinuityForm);
+  }
+
+  async function handleContinuitySubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!campaignId || !continuityForm.title.trim() || !continuityForm.body.trim()) {
+      return;
+    }
+
+    const input: ContinuityRecordInput = {
+      type: continuityForm.type,
+      title: continuityForm.title.trim(),
+      body: continuityForm.body.trim(),
+      status: editingContinuityRecord?.status ?? "proposed",
+      occurredAtText: continuityForm.occurredAtText.trim() || null,
+      sessionId: activeSessionId,
+      sourceType: editingContinuityRecord?.sourceType ?? "manual",
+      sourceRef: editingContinuityRecord?.sourceRef ?? null,
+      tags: continuityForm.tags
+        .split(",")
+        .map((tag) => tag.trim())
+        .filter(Boolean),
+      metadata: editingContinuityRecord?.metadata ?? { source: "manual" }
+    };
+
+    setIsSavingContinuity(true);
+    setContinuityStatus(null);
+    setContinuityError(null);
+    try {
+      if (editingContinuityRecord) {
+        const response = await updateContinuityRecord(campaignId, editingContinuityRecord.id, input);
+        setContinuityRecords((records) => mergeContinuityRecord(records, response.record));
+        setContinuityStatus("Continuity updated");
+      } else {
+        const response = await createContinuityRecord(campaignId, input);
+        setContinuityRecords((records) => [response.record, ...records]);
+        setContinuityStatus("Proposed continuity saved");
+      }
+      setEditingContinuityRecord(null);
+      setContinuityForm(emptyContinuityForm);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "DNDMind could not save that continuity record. Please try again.";
+      setContinuityError(message);
+      setError(message);
+    } finally {
+      setIsSavingContinuity(false);
+    }
+  }
+
+  async function handleContinuityAction(recordId: string, action: "canonize" | "resolve" | "archive") {
+    if (!campaignId) {
+      return;
+    }
+    setUpdatingContinuityId(recordId);
+    setContinuityStatus(null);
+    setContinuityError(null);
+    try {
+      const response =
+        action === "canonize"
+          ? await canonizeContinuityRecord(campaignId, recordId)
+          : action === "resolve"
+            ? await resolveContinuityRecord(campaignId, recordId)
+            : await archiveContinuityRecord(campaignId, recordId);
+      if (action === "archive") {
+        setContinuityRecords((records) => records.filter((record) => record.id !== recordId));
+      } else {
+        setContinuityRecords((records) => mergeContinuityRecord(records, response.record));
+      }
+      setContinuityStatus(action === "canonize" ? "Marked canon" : action === "resolve" ? "Marked resolved" : "Archived");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "DNDMind could not update that continuity record. Please try again.";
+      setContinuityError(message);
+      setError(message);
+    } finally {
+      setUpdatingContinuityId(null);
+    }
+  }
+
+  async function handleContinuityCheck(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!campaignId || !continuityCheckText.trim()) {
+      return;
+    }
+    setIsCheckingContinuity(true);
+    setContinuityStatus(null);
+    setContinuityError(null);
+    try {
+      const response = await checkContinuity(campaignId, { text: continuityCheckText.trim() });
+      setContinuityCheck(response);
+      setContinuityStatus("Continuity check complete");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "DNDMind could not check that text. Please try again.";
+      setContinuityError(message);
+      setError(message);
+    } finally {
+      setIsCheckingContinuity(false);
+    }
+  }
+
+  async function saveContinuityFromSuggestedAction(payload: Record<string, unknown>) {
+    if (!campaignId) {
+      return;
+    }
+    const records = Array.isArray(payload.records) ? payload.records : [payload];
+    const saved: ContinuityRecord[] = [];
+    for (const item of records) {
+      const record = object(item);
+      const input: ContinuityRecordInput = {
+        type: (text(record.type) || "fact") as ContinuityRecordType,
+        title: text(record.title) || "Proposed continuity",
+        body: text(record.body) || text(record.description) || text(record.summary) || "Proposed continuity record.",
+        status: "proposed",
+        occurredAtText: nullableText(record.occurredAtText),
+        sourceType: "chat",
+        sourceRef: conversationId,
+        confidence: typeof record.confidence === "number" ? record.confidence : null,
+        tags: Array.isArray(record.tags) ? record.tags.map(text).filter(Boolean) : [],
+        metadata: { ...object(record.metadata), aiSuggested: true }
+      };
+      const response = await createContinuityRecord(campaignId, input);
+      saved.push(response.record);
+    }
+    setContinuityRecords((current) => [...saved, ...current]);
+    setContinuityStatus(`${saved.length} proposed continuit${saved.length === 1 ? "y" : "ies"} saved`);
   }
 
   async function handleFileInputChange(event: ChangeEvent<HTMLInputElement>) {
@@ -1669,8 +2002,21 @@ export default function Home() {
       hpMax: character.maxHp,
       tempHp: character.tempHp,
       armorClass: character.armorClass,
-      conditions: character.conditions,
+      conditions: character.conditions.map((condition) => ({
+        slug: condition.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""),
+        name: condition,
+        ruleset: "dnd5e",
+        version: "latest",
+        duration: null,
+        saveAbility: null,
+        saveDc: null,
+        notes: null
+      })),
       concentrating: false,
+      concentrationStatus: "none",
+      deathSaveSuccesses: character.deathSaveSuccesses,
+      deathSaveFailures: character.deathSaveFailures,
+      deathSaveState: null,
       notes: character.notes,
       sourceType: "party_character",
       sourceId: character.id,
@@ -1724,6 +2070,9 @@ export default function Home() {
       } else if (action.action === "saveSessionSummary") {
         await saveCurrentSessionSummary(action.payload);
         setActionStatus("Session summary saved");
+      } else if (action.action === "saveContinuity") {
+        await saveContinuityFromSuggestedAction(action.payload);
+        setActionStatus("Proposed continuity saved");
       } else if (action.action === "prompt") {
         setInput(String(action.payload.message ?? ""));
         setActionStatus("Prompt loaded");
@@ -1735,6 +2084,7 @@ export default function Home() {
 
       const updatedMemory = await getCampaignMemory(campaignId);
       setMemory(savedEncounter ? mergeSavedEncounter(updatedMemory, savedEncounter) : updatedMemory);
+      await refreshContinuity();
       setEncounters(await getEncounters(campaignId));
       setMemoryError(null);
       setSessions(await getSessions(campaignId));
@@ -1983,6 +2333,13 @@ export default function Home() {
     setSessionSaveStatus(null);
     setDraftStatus(null);
     setMemory(emptyCampaignMemory);
+    setContinuityRecords([]);
+    setContinuityStatus(null);
+    setContinuityError(null);
+    setContinuityForm(emptyContinuityForm);
+    setEditingContinuityRecord(null);
+    setContinuityCheck(null);
+    setContinuityCheckText("");
     setCombat(null);
     setCombatStatus(null);
     setConversationId(null);
@@ -2237,6 +2594,40 @@ export default function Home() {
                 </div>
               ))}
             </div>
+
+            <MonsterLibraryPanel
+              monsters={monsterResults}
+              selectedMonster={selectedMonster}
+              query={monsterQuery}
+              typeFilter={monsterTypeFilter}
+              sizeFilter={monsterSizeFilter}
+              crMin={monsterCrMin}
+              crMax={monsterCrMax}
+              status={monsterStatus}
+              isSearching={isSearchingMonsters}
+              canAddToEncounter={Boolean(editingEncounter)}
+              canAddToCombat={Boolean(combat && !combat.endedAt)}
+              isAdding={isSavingEncounter || isSavingCombat}
+              onQueryChange={setMonsterQuery}
+              onTypeChange={setMonsterTypeFilter}
+              onSizeChange={setMonsterSizeFilter}
+              onCrMinChange={setMonsterCrMin}
+              onCrMaxChange={setMonsterCrMax}
+              onSearch={handleMonsterSearch}
+              onSelect={setSelectedMonster}
+              onAddToEncounter={handleAddMonsterToEncounter}
+              onAddToCombat={handleAddMonsterToCombat}
+            />
+
+            {(ruleActions.length > 0 || ruleConditions.length > 0) && (
+              <div className="mt-5 border-t border-white/10 pt-4">
+                <h3 className="text-sm font-semibold text-white">Actions / Conditions</h3>
+                <div className="mt-3 grid gap-3">
+                  <RulesEntityReference title="Actions" entities={ruleActions} onUse={(entity) => setRulesQuery(entity.name)} />
+                  <RulesEntityReference title="Conditions" entities={ruleConditions} onUse={(entity) => setRulesQuery(entity.name)} />
+                </div>
+              </div>
+            )}
 
             <div className="mt-5 border-t border-white/10 pt-4">
             <h3 className="text-sm font-semibold text-white">Campaign Knowledge</h3>
@@ -2689,6 +3080,7 @@ export default function Home() {
             <CombatPanel
               combat={combat}
               party={party}
+              ruleConditions={ruleConditions}
               isLoading={isLoadingCombat}
               isSaving={isSavingCombat}
               status={combatStatus}
@@ -2963,6 +3355,31 @@ export default function Home() {
             />
           </section>
 
+          <section id="campaign-continuity" className="scroll-mt-4 mt-7">
+            <ContinuityPanel
+              records={continuityRecords}
+              search={continuitySearch}
+              form={continuityForm}
+              editingRecord={editingContinuityRecord}
+              checkText={continuityCheckText}
+              checkResult={continuityCheck}
+              isLoading={isLoadingContinuity}
+              isSaving={isSavingContinuity}
+              isChecking={isCheckingContinuity}
+              updatingRecordId={updatingContinuityId}
+              status={continuityStatus}
+              error={continuityError}
+              onSearchChange={setContinuitySearch}
+              onFormChange={setContinuityForm}
+              onSubmit={handleContinuitySubmit}
+              onEdit={startEditingContinuity}
+              onCancelEdit={cancelEditingContinuity}
+              onAction={handleContinuityAction}
+              onCheckTextChange={setContinuityCheckText}
+              onCheck={handleContinuityCheck}
+            />
+          </section>
+
           <section id="campaign-memory" className="scroll-mt-4 mt-7">
             <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-copper">Memory</h2>
             <div className="mt-3 space-y-3">
@@ -3047,6 +3464,7 @@ export default function Home() {
 function CombatPanel({
   combat,
   party,
+  ruleConditions,
   isLoading,
   isSaving,
   status,
@@ -3060,6 +3478,7 @@ function CombatPanel({
 }: {
   combat: Combat | null;
   party: PartyCharacter[];
+  ruleConditions: RuleEntity[];
   isLoading: boolean;
   isSaving: boolean;
   status: string | null;
@@ -3161,6 +3580,7 @@ function CombatPanel({
                   isCurrent={combatant.id === combat.currentCombatantId}
                   isEditing={editingCombatantId === combatant.id}
                   isSaving={isSaving}
+                  ruleConditions={ruleConditions}
                   onEdit={() => setEditingCombatantId(combatant.id)}
                   onCancel={() => setEditingCombatantId(null)}
                   onSave={async (input) => {
@@ -3178,6 +3598,7 @@ function CombatPanel({
               {isAdding && (
                 <CombatantForm
                   isSaving={isSaving}
+                  ruleConditions={ruleConditions}
                   submitLabel="Add Combatant"
                   onSubmit={async (input) => {
                     await onAddCombatant(input);
@@ -3201,6 +3622,7 @@ function CombatantRow({
   isCurrent,
   isEditing,
   isSaving,
+  ruleConditions,
   onEdit,
   onCancel,
   onSave
@@ -3210,12 +3632,24 @@ function CombatantRow({
   isCurrent: boolean;
   isEditing: boolean;
   isSaving: boolean;
+  ruleConditions: RuleEntity[];
   onEdit: () => void;
   onCancel: () => void;
   onSave: (input: CombatantInput) => Promise<void>;
 }) {
   const hpLabel = combatant.hpCurrent === null && combatant.hpMax === null ? "HP -" : `${combatant.hpCurrent ?? "-"}/${combatant.hpMax ?? "-"}`;
-  const conditionLabel = combatant.conditions.length ? combatant.conditions.join(", ") : "No conditions";
+  const conditionLabel = combatant.conditions.length ? combatant.conditions.map((condition) => condition.name).join(", ") : "No conditions";
+  const deathLabel = combatant.combatantType === "pc" && (combatant.deathSaveSuccesses !== null || combatant.deathSaveFailures !== null || combatant.deathSaveState)
+    ? ` · Death ${combatant.deathSaveSuccesses ?? 0}/${combatant.deathSaveFailures ?? 0}${combatant.deathSaveState ? ` ${combatant.deathSaveState}` : ""}`
+    : "";
+  const concentrationLabel = combatant.concentrating
+    ? `Concentrating${combatant.concentrationEffect ? `: ${combatant.concentrationEffect}` : ""}`
+    : combatant.concentrationStatus === "broken" || combatant.concentrationStatus === "ended"
+      ? `Concentration ${combatant.concentrationStatus}`
+      : "";
+  const monsterSnapshot = object(combatant.sourceMetadata?.monster);
+  const monsterTraits = Array.isArray(monsterSnapshot.traits) ? monsterSnapshot.traits : [];
+  const monsterActions = Array.isArray(monsterSnapshot.actions) ? monsterSnapshot.actions : [];
 
   return (
     <div className={isCurrent ? "bg-copper/10" : "bg-white"}>
@@ -3228,14 +3662,34 @@ function CombatantRow({
               <span className="rounded-full bg-mist px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-moss">{combatant.combatantType}</span>
               {combatant.concentrating && <span className="rounded-full bg-copper/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-copper">Conc.</span>}
             </div>
-            <p className="mt-1 text-xs leading-5 text-moss/75">Init {combatant.initiative ?? "-"} · HP {hpLabel}{combatant.tempHp ? ` +${combatant.tempHp} temp` : ""} · AC {combatant.armorClass ?? "-"}</p>
+            <p className="mt-1 text-xs leading-5 text-moss/75">Init {combatant.initiative ?? "-"} · HP {hpLabel}{combatant.tempHp ? ` +${combatant.tempHp} temp` : ""} · AC {combatant.armorClass ?? "-"}{deathLabel}</p>
             <p className="mt-1 line-clamp-2 text-xs leading-5 text-moss/65">{conditionLabel}{combatant.notes ? ` · ${combatant.notes}` : ""}</p>
+            {(combatant.conditions.length > 0 || concentrationLabel) && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {combatant.conditions.map((condition) => {
+                  const rule = ruleConditions.find((item) => item.slug === condition.slug);
+                  const detail = [rule?.summary, condition.duration ? `Duration: ${condition.duration}` : null, condition.saveAbility ? `Save: ${condition.saveAbility}${condition.saveDc ? ` DC ${condition.saveDc}` : ""}` : null, condition.notes].filter(Boolean).join(" ");
+                  return (
+                    <span key={condition.slug} title={detail || condition.name} className="rounded-full bg-parchment px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-moss">
+                      {condition.name}
+                    </span>
+                  );
+                })}
+                {concentrationLabel && <span title={combatant.concentrationStatus} className="rounded-full bg-copper/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-copper">{concentrationLabel}</span>}
+              </div>
+            )}
+            {(monsterTraits.length > 0 || monsterActions.length > 0) && (
+              <div className="mt-2 rounded-md bg-parchment/70 px-3 py-2 text-xs leading-5 text-moss/75">
+                {monsterTraits.length > 0 && <p><span className="font-semibold text-ink">Traits:</span> {monsterTraits.slice(0, 3).map((item) => text(object(item).name)).filter(Boolean).join(", ")}</p>}
+                {monsterActions.length > 0 && <p><span className="font-semibold text-ink">Actions:</span> {monsterActions.slice(0, 4).map((item) => text(object(item).name)).filter(Boolean).join(", ")}</p>}
+              </div>
+            )}
           </div>
           <button type="button" onClick={isEditing ? onCancel : onEdit} disabled={isSaving} className="rounded-md border border-moss/15 px-2 py-1 text-xs font-semibold text-moss hover:border-copper disabled:cursor-not-allowed disabled:opacity-50">
             {isEditing ? "Close" : "Edit"}
           </button>
         </div>
-        {isEditing && <CombatantForm combatant={combatant} isSaving={isSaving} submitLabel="Save" onSubmit={onSave} />}
+        {isEditing && <CombatantForm combatant={combatant} isSaving={isSaving} ruleConditions={ruleConditions} submitLabel="Save" onSubmit={onSave} />}
       </div>
     </div>
   );
@@ -3244,11 +3698,13 @@ function CombatantRow({
 function CombatantForm({
   combatant,
   isSaving,
+  ruleConditions,
   submitLabel,
   onSubmit
 }: {
   combatant?: Combatant;
   isSaving: boolean;
+  ruleConditions: RuleEntity[];
   submitLabel: string;
   onSubmit: (input: CombatantInput) => Promise<void>;
 }) {
@@ -3261,16 +3717,57 @@ function CombatantForm({
     tempHp: combatant?.tempHp?.toString() ?? "",
     armorClass: combatant?.armorClass?.toString() ?? "",
     notes: combatant?.notes ?? "",
-    concentrating: combatant?.concentrating ?? false
+    concentrating: combatant?.concentrating ?? false,
+    concentrationEffect: combatant?.concentrationEffect ?? "",
+    concentrationStatus: combatant?.concentrationStatus ?? (combatant?.concentrating ? "active" : "none"),
+    deathSaveSuccesses: combatant?.deathSaveSuccesses?.toString() ?? "",
+    deathSaveFailures: combatant?.deathSaveFailures?.toString() ?? "",
+    deathSaveState: combatant?.deathSaveState ?? ""
   });
-  const [conditions, setConditions] = useState<string[]>(combatant?.conditions ?? []);
+  const [conditions, setConditions] = useState<CombatantInput["conditions"]>(combatant?.conditions ?? []);
+  const availableConditions = ruleConditions.length
+    ? ruleConditions
+    : combatConditions.map((name) => ({
+        id: name,
+        sourceId: "",
+        ruleset: "dnd5e",
+        version: "latest",
+        entityType: "condition",
+        name,
+        slug: name,
+        summary: "",
+        body: "",
+        sourcePath: null,
+        sourceHeading: null,
+        sourceChunkId: null,
+        metadata: {},
+        citation: {},
+        createdAt: "",
+        updatedAt: ""
+      }) as RuleEntity);
 
   function updateField(key: keyof typeof form, value: string | boolean) {
     setForm((current) => ({ ...current, [key]: value }));
   }
 
-  function toggleCondition(condition: string) {
-    setConditions((current) => current.includes(condition) ? current.filter((item) => item !== condition) : [...current, condition]);
+  function toggleCondition(rule: RuleEntity) {
+    setConditions((current = []) =>
+      current.some((item) => item.slug === rule.slug)
+        ? current.filter((item) => item.slug !== rule.slug)
+        : [
+            ...current,
+            {
+              slug: rule.slug,
+              name: rule.name,
+              ruleset: rule.ruleset,
+              version: rule.version,
+              duration: null,
+              saveAbility: null,
+              saveDc: null,
+              notes: null
+            }
+          ]
+    );
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -3285,6 +3782,11 @@ function CombatantForm({
       armorClass: numberOrNull(form.armorClass),
       conditions,
       concentrating: form.concentrating,
+      concentrationEffect: form.concentrationEffect.trim() || null,
+      concentrationStatus: form.concentrating ? "active" : form.concentrationStatus || "none",
+      deathSaveSuccesses: numberOrNull(form.deathSaveSuccesses),
+      deathSaveFailures: numberOrNull(form.deathSaveFailures),
+      deathSaveState: form.deathSaveState || null,
       notes: form.notes.trim() || null,
       sourceType: combatant?.sourceType ?? null,
       sourceId: combatant?.sourceId ?? null,
@@ -3317,15 +3819,62 @@ function CombatantForm({
         <input type="checkbox" checked={form.concentrating} onChange={(event) => updateField("concentrating", event.target.checked)} className="h-4 w-4 rounded border-moss/20 text-copper" />
         Concentrating
       </label>
+      <div className="grid grid-cols-2 gap-2">
+        <FormField label="Effect" value={form.concentrationEffect} onChange={(value) => updateField("concentrationEffect", value)} />
+        <label className="text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+          Conc. Status
+          <select value={form.concentrationStatus} onChange={(event) => updateField("concentrationStatus", event.target.value)} disabled={form.concentrating} className="mt-1 w-full rounded-md border border-moss/20 bg-white px-2 py-2 text-sm normal-case tracking-normal text-ink disabled:opacity-60">
+            <option value="none">None</option>
+            <option value="ended">Ended</option>
+            <option value="broken">Broken</option>
+          </select>
+        </label>
+      </div>
+      {form.combatantType === "pc" && (
+        <div className="grid grid-cols-3 gap-2 rounded-md bg-white p-2">
+          <FormField label="Death +" type="number" min={0} max={3} value={form.deathSaveSuccesses} onChange={(value) => updateField("deathSaveSuccesses", value)} />
+          <FormField label="Death -" type="number" min={0} max={3} value={form.deathSaveFailures} onChange={(value) => updateField("deathSaveFailures", value)} />
+          <label className="text-xs font-semibold uppercase tracking-[0.12em] text-copper">
+            State
+            <select value={form.deathSaveState} onChange={(event) => updateField("deathSaveState", event.target.value)} className="mt-1 w-full rounded-md border border-moss/20 bg-white px-2 py-2 text-sm normal-case tracking-normal text-ink">
+              <option value="">Auto</option>
+              <option value="dying">Dying</option>
+              <option value="stable">Stable</option>
+              <option value="dead">Dead</option>
+            </select>
+          </label>
+        </div>
+      )}
       <div>
         <p className="text-xs font-semibold uppercase tracking-[0.12em] text-copper">Conditions</p>
         <div className="mt-2 flex flex-wrap gap-1.5">
-          {combatConditions.map((condition) => (
-            <button key={condition} type="button" onClick={() => toggleCondition(condition)} aria-pressed={conditions.includes(condition)} className={`rounded-md border px-2 py-1 text-[11px] font-semibold uppercase tracking-[0.08em] transition ${conditions.includes(condition) ? "border-copper bg-copper text-white" : "border-moss/15 bg-white text-moss hover:border-copper"}`}>
-              {condition}
+          {availableConditions.map((condition) => {
+            const selected = conditions?.some((item) => item.slug === condition.slug) ?? false;
+            return (
+            <button key={condition.slug} type="button" onClick={() => toggleCondition(condition)} aria-pressed={selected} title={condition.summary || condition.sourceHeading || condition.name} className={`rounded-md border px-2 py-1 text-[11px] font-semibold uppercase tracking-[0.08em] transition ${selected ? "border-copper bg-copper text-white" : "border-moss/15 bg-white text-moss hover:border-copper"}`}>
+              {condition.name}
             </button>
-          ))}
+            );
+          })}
         </div>
+        {conditions && conditions.length > 0 && (
+          <div className="mt-2 space-y-2">
+            {conditions.map((condition) => {
+              const rule = availableConditions.find((item) => item.slug === condition.slug);
+              return (
+                <div key={condition.slug} className="rounded-md border border-moss/10 bg-white p-2">
+                  <p className="text-xs font-semibold text-ink">{condition.name}</p>
+                  {rule?.summary && <p className="mt-1 line-clamp-2 text-xs leading-5 text-moss/70">{rule.summary}</p>}
+                  <div className="mt-2 grid grid-cols-3 gap-2">
+                    <input value={condition.duration ?? ""} onChange={(event) => setConditions((current = []) => current.map((item) => item.slug === condition.slug ? { ...item, duration: event.target.value || null } : item))} placeholder="Duration" className="rounded-md border border-moss/20 px-2 py-1 text-xs text-ink placeholder:text-moss/45" />
+                    <input value={condition.saveAbility ?? ""} onChange={(event) => setConditions((current = []) => current.map((item) => item.slug === condition.slug ? { ...item, saveAbility: event.target.value || null } : item))} placeholder="Save" className="rounded-md border border-moss/20 px-2 py-1 text-xs text-ink placeholder:text-moss/45" />
+                    <input type="number" value={condition.saveDc ?? ""} onChange={(event) => setConditions((current = []) => current.map((item) => item.slug === condition.slug ? { ...item, saveDc: numberOrNull(event.target.value) } : item))} placeholder="DC" className="rounded-md border border-moss/20 px-2 py-1 text-xs text-ink placeholder:text-moss/45" />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
       <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-copper">
         Notes
@@ -4353,6 +4902,442 @@ function mergeUpdatedHook(memory: CampaignMemory, hook: MemoryHook): CampaignMem
   };
 }
 
+function mergeContinuityRecord(records: ContinuityRecord[], record: ContinuityRecord): ContinuityRecord[] {
+  return [record, ...records.filter((item) => item.id !== record.id)];
+}
+
+function MonsterLibraryPanel({
+  monsters,
+  selectedMonster,
+  query,
+  typeFilter,
+  sizeFilter,
+  crMin,
+  crMax,
+  status,
+  isSearching,
+  canAddToEncounter,
+  canAddToCombat,
+  isAdding,
+  onQueryChange,
+  onTypeChange,
+  onSizeChange,
+  onCrMinChange,
+  onCrMaxChange,
+  onSearch,
+  onSelect,
+  onAddToEncounter,
+  onAddToCombat
+}: {
+  monsters: RuleMonster[];
+  selectedMonster: RuleMonster | null;
+  query: string;
+  typeFilter: string;
+  sizeFilter: string;
+  crMin: string;
+  crMax: string;
+  status: string | null;
+  isSearching: boolean;
+  canAddToEncounter: boolean;
+  canAddToCombat: boolean;
+  isAdding: boolean;
+  onQueryChange: (value: string) => void;
+  onTypeChange: (value: string) => void;
+  onSizeChange: (value: string) => void;
+  onCrMinChange: (value: string) => void;
+  onCrMaxChange: (value: string) => void;
+  onSearch: (event?: FormEvent<HTMLFormElement>) => Promise<void>;
+  onSelect: (monster: RuleMonster) => void;
+  onAddToEncounter: (monster: RuleMonster, quantity: number) => Promise<void>;
+  onAddToCombat: (monster: RuleMonster, quantity: number) => Promise<void>;
+}) {
+  const [quantity, setQuantity] = useState(1);
+  const monster = selectedMonster ?? monsters[0] ?? null;
+  const abilityScores = monster ? ["str", "dex", "con", "int", "wis", "cha"].map((key) => `${key.toUpperCase()} ${text(monster.abilityScores?.[key]) || "-"}`) : [];
+  return (
+    <div className="mt-5 border-t border-white/10 pt-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-white">Monster Library</h3>
+        <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-mist/70">SRD</span>
+      </div>
+      <form onSubmit={onSearch} className="mt-3 grid gap-2">
+        <div className="grid grid-cols-[minmax(0,1fr)_4.5rem] gap-2">
+          <input value={query} onChange={(event) => onQueryChange(event.target.value)} className="min-w-0 rounded-md border border-white/15 bg-white/10 px-3 py-2 text-sm text-white placeholder:text-mist/70" placeholder="Search monsters" />
+          <button type="submit" disabled={isSearching} className="min-w-0 rounded-md bg-white px-2 py-2 text-xs font-semibold text-moss disabled:cursor-not-allowed disabled:opacity-50">
+            {isSearching ? "..." : "Find"}
+          </button>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <input value={typeFilter} onChange={(event) => onTypeChange(event.target.value)} className="rounded-md border border-white/15 bg-white/10 px-2 py-1.5 text-xs text-white placeholder:text-mist/70" placeholder="Type" />
+          <input value={sizeFilter} onChange={(event) => onSizeChange(event.target.value)} className="rounded-md border border-white/15 bg-white/10 px-2 py-1.5 text-xs text-white placeholder:text-mist/70" placeholder="Size" />
+          <input value={crMin} onChange={(event) => onCrMinChange(event.target.value)} className="rounded-md border border-white/15 bg-white/10 px-2 py-1.5 text-xs text-white placeholder:text-mist/70" placeholder="Min CR" />
+          <input value={crMax} onChange={(event) => onCrMaxChange(event.target.value)} className="rounded-md border border-white/15 bg-white/10 px-2 py-1.5 text-xs text-white placeholder:text-mist/70" placeholder="Max CR" />
+        </div>
+      </form>
+      {status && <p className="mt-2 text-xs leading-5 text-mist">{status}</p>}
+      <div className="mt-3 grid gap-2">
+        {monsters.slice(0, 8).map((item) => (
+          <button key={`${item.ruleset}-${item.version}-${item.slug}`} type="button" onClick={() => onSelect(item)} className={`rounded-md border px-3 py-2 text-left transition ${monster?.slug === item.slug ? "border-copper bg-white/15" : "border-white/10 bg-white/10 hover:border-copper/60"}`}>
+            <span className="block text-xs font-semibold text-white">{item.name}</span>
+            <span className="mt-1 block text-[11px] text-mist">{[item.size, item.type, item.challengeRating ? `CR ${item.challengeRating}` : null, item.xp ? `${item.xp} XP` : null].filter(Boolean).join(" · ")}</span>
+          </button>
+        ))}
+      </div>
+      {monster && (
+        <div className="mt-3 rounded-md border border-white/10 bg-white/10 p-3 text-xs text-mist">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="break-words text-sm font-semibold text-white">{monster.name}</p>
+              <p className="mt-0.5">{[monster.size, monster.type, monster.subtype ? `(${monster.subtype})` : null, monster.alignment].filter(Boolean).join(" ")}</p>
+            </div>
+            <EncounterMetaPill value={monster.challengeRating ? `CR ${monster.challengeRating}` : "CR ?"} className="bg-white/15 text-mist" />
+          </div>
+          <div className="mt-3 grid grid-cols-3 gap-2">
+            <MonsterStat label="AC" value={monster.armorClass} />
+            <MonsterStat label="HP" value={monster.hitPoints} />
+            <MonsterStat label="XP" value={monster.xp} />
+          </div>
+          <p className="mt-2 leading-5"><span className="font-semibold text-white">Speed:</span> {formatMonsterObject(monster.speed) || "-"}</p>
+          <p className="mt-1 leading-5"><span className="font-semibold text-white">Abilities:</span> {abilityScores.join(" · ")}</p>
+          <p className="mt-1 leading-5"><span className="font-semibold text-white">Senses:</span> {formatMonsterObject(monster.senses) || "-"}</p>
+          <p className="mt-1 leading-5"><span className="font-semibold text-white">Languages:</span> {monster.languages || "-"}</p>
+          <MonsterFeatureList label="Traits" features={monster.traits} />
+          <MonsterFeatureList label="Actions" features={monster.actions} />
+          <MonsterFeatureList label="Reactions" features={monster.reactions} />
+          <MonsterFeatureList label="Legendary" features={monster.legendaryActions} />
+          <p className="mt-3 border-t border-white/10 pt-2 text-[11px] leading-5 text-mist/70">
+            {[monster.ruleset, monster.version, monster.sourcePath, monster.citation?.licenseName].filter(Boolean).join(" · ")}
+          </p>
+          <div className="mt-3 flex items-center gap-2">
+            <input type="number" min={1} max={50} value={quantity} onChange={(event) => setQuantity(Math.max(1, Math.min(50, Number.parseInt(event.target.value, 10) || 1)))} className="w-16 rounded-md border border-white/15 bg-moss px-2 py-1.5 text-xs text-white" aria-label="Monster quantity" />
+            <button type="button" disabled={!canAddToEncounter || isAdding} onClick={() => onAddToEncounter(monster, quantity)} className="flex-1 rounded-md border border-white/15 px-2 py-1.5 text-[11px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45">
+              Add Encounter
+            </button>
+            <button type="button" disabled={!canAddToCombat || isAdding} onClick={() => onAddToCombat(monster, quantity)} className="flex-1 rounded-md bg-white px-2 py-1.5 text-[11px] font-semibold text-moss disabled:cursor-not-allowed disabled:opacity-45">
+              Add Combat
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MonsterStat({ label, value }: { label: string; value: unknown }) {
+  return (
+    <div className="rounded-md bg-moss/60 px-2 py-1.5 text-center">
+      <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-mist/70">{label}</p>
+      <p className="mt-0.5 text-sm font-semibold text-white">{text(value) || "-"}</p>
+    </div>
+  );
+}
+
+function MonsterFeatureList({ label, features }: { label: string; features: Array<{ name?: string; description?: string }> }) {
+  const visible = features.filter((feature) => text(feature.name) || text(feature.description)).slice(0, 6);
+  if (!visible.length) {
+    return null;
+  }
+  return (
+    <div className="mt-3">
+      <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-copper">{label}</p>
+      <div className="mt-1 space-y-1.5">
+        {visible.map((feature, index) => (
+          <p key={`${label}-${index}`} className="leading-5">
+            <span className="font-semibold text-white">{text(feature.name) || "Feature"}.</span> {text(feature.description)}
+          </p>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function formatMonsterObject(value: Record<string, unknown> | null | undefined) {
+  if (!value || typeof value !== "object") {
+    return "";
+  }
+  return Object.entries(value)
+    .map(([key, item]) => `${splitCamelCase(key)} ${text(item)}`)
+    .filter(Boolean)
+    .join(", ");
+}
+
+function RulesEntityReference({ title, entities, onUse }: { title: string; entities: RuleEntity[]; onUse: (entity: RuleEntity) => void }) {
+  if (!entities.length) {
+    return null;
+  }
+  return (
+    <div>
+      <div className="flex items-center justify-between">
+        <p className="text-xs font-semibold uppercase tracking-[0.14em] text-copper">{title}</p>
+        <span className="text-[11px] text-mist/70">{entities.length}</span>
+      </div>
+      <div className="mt-2 grid gap-2">
+        {entities.slice(0, 12).map((entity) => (
+          <button key={`${entity.entityType}-${entity.slug}`} type="button" onClick={() => onUse(entity)} title={entity.body || entity.summary} className="rounded-md border border-white/10 bg-white/10 px-3 py-2 text-left transition hover:border-copper/60 hover:bg-white/15">
+            <span className="block text-xs font-semibold text-white">{entity.name}</span>
+            <span className="mt-1 line-clamp-2 block text-xs leading-5 text-mist">{entity.summary || entity.sourceHeading || entity.sourcePath || "SRD-backed reference"}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ContinuityPanel({
+  records,
+  search,
+  form,
+  editingRecord,
+  checkText,
+  checkResult,
+  isLoading,
+  isSaving,
+  isChecking,
+  updatingRecordId,
+  status,
+  error,
+  onSearchChange,
+  onFormChange,
+  onSubmit,
+  onEdit,
+  onCancelEdit,
+  onAction,
+  onCheckTextChange,
+  onCheck
+}: {
+  records: ContinuityRecord[];
+  search: string;
+  form: ContinuityFormState;
+  editingRecord: ContinuityRecord | null;
+  checkText: string;
+  checkResult: ContinuityCheckResponse | null;
+  isLoading: boolean;
+  isSaving: boolean;
+  isChecking: boolean;
+  updatingRecordId: string | null;
+  status: string | null;
+  error: string | null;
+  onSearchChange: (value: string) => void;
+  onFormChange: (value: ContinuityFormState) => void;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => Promise<void>;
+  onEdit: (record: ContinuityRecord) => void;
+  onCancelEdit: () => void;
+  onAction: (recordId: string, action: "canonize" | "resolve" | "archive") => Promise<void>;
+  onCheckTextChange: (value: string) => void;
+  onCheck: (event: FormEvent<HTMLFormElement>) => Promise<void>;
+}) {
+  const query = search.trim().toLowerCase();
+  const visibleRecords = query
+    ? records.filter((record) =>
+        [record.title, record.body, record.type, record.status, record.occurredAtText, record.sourceType, record.tags.join(" ")]
+          .join(" ")
+          .toLowerCase()
+          .includes(query)
+      )
+    : records;
+  const groups = [
+    {
+      key: "facts",
+      title: "Canon facts",
+      records: visibleRecords.filter((record) => record.status === "canon" && record.type === "fact")
+    },
+    {
+      key: "timeline",
+      title: "Timeline",
+      records: visibleRecords.filter((record) => record.type === "timeline_event")
+    },
+    {
+      key: "hooks",
+      title: "Open hooks",
+      records: visibleRecords.filter((record) => record.type === "hook" && record.status !== "resolved")
+    },
+    {
+      key: "rumors",
+      title: "Rumors/theories",
+      records: visibleRecords.filter((record) => record.type === "rumor" || record.type === "theory")
+    },
+    {
+      key: "contradictions",
+      title: "Contradictions",
+      records: visibleRecords.filter((record) => record.type === "contradiction" || record.status === "contradicted")
+    },
+    {
+      key: "retcons",
+      title: "Retcons",
+      records: visibleRecords.filter((record) => record.type === "retcon")
+    }
+  ];
+
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-copper">Continuity</h2>
+        <span className="text-xs font-semibold text-moss/60">{records.length} records</span>
+      </div>
+      <div className="mt-3 overflow-hidden rounded-lg border border-moss/15 bg-white shadow-sm">
+        <div className="border-b border-moss/10 bg-parchment/35 p-3">
+          <input
+            value={search}
+            onChange={(event) => onSearchChange(event.target.value)}
+            placeholder="Search canon, rumors, hooks..."
+            className="w-full rounded-md border border-moss/20 bg-white px-3 py-2 text-sm text-ink outline-none transition placeholder:text-moss/45 focus:border-copper focus:ring-2 focus:ring-copper/15"
+          />
+        </div>
+
+        <form onSubmit={onSubmit} className="space-y-3 border-b border-moss/10 p-3">
+          <div className="grid grid-cols-[110px_minmax(0,1fr)] gap-2">
+            <select
+              value={form.type}
+              onChange={(event) => onFormChange({ ...form, type: event.target.value as ContinuityRecordType })}
+              className="rounded-md border border-moss/20 bg-white px-2 py-2 text-sm text-ink outline-none focus:border-copper focus:ring-2 focus:ring-copper/15"
+            >
+              {continuityTypeOptions.map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+            <input
+              value={form.title}
+              onChange={(event) => onFormChange({ ...form, title: event.target.value })}
+              placeholder="Title"
+              className="min-w-0 rounded-md border border-moss/20 bg-white px-3 py-2 text-sm text-ink outline-none transition placeholder:text-moss/45 focus:border-copper focus:ring-2 focus:ring-copper/15"
+            />
+          </div>
+          <textarea
+            value={form.body}
+            onChange={(event) => onFormChange({ ...form, body: event.target.value })}
+            rows={3}
+            placeholder="What is established, suspected, unresolved, or contradicted?"
+            className="w-full resize-none rounded-md border border-moss/20 bg-white px-3 py-2 text-sm leading-6 text-ink outline-none transition placeholder:text-moss/45 focus:border-copper focus:ring-2 focus:ring-copper/15"
+          />
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              value={form.occurredAtText}
+              onChange={(event) => onFormChange({ ...form, occurredAtText: event.target.value })}
+              placeholder="Session 12"
+              className="min-w-0 rounded-md border border-moss/20 bg-white px-3 py-2 text-sm text-ink outline-none transition placeholder:text-moss/45 focus:border-copper focus:ring-2 focus:ring-copper/15"
+            />
+            <input
+              value={form.tags}
+              onChange={(event) => onFormChange({ ...form, tags: event.target.value })}
+              placeholder="tags, comma separated"
+              className="min-w-0 rounded-md border border-moss/20 bg-white px-3 py-2 text-sm text-ink outline-none transition placeholder:text-moss/45 focus:border-copper focus:ring-2 focus:ring-copper/15"
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs leading-5 text-moss/65">{editingRecord ? "Editing preserves current status." : "New records start proposed."}</p>
+            <div className="flex gap-2">
+              {editingRecord && (
+                <button type="button" onClick={onCancelEdit} className="rounded-md border border-moss/20 px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-moss/75">
+                  Cancel
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={isSaving || !form.title.trim() || !form.body.trim()}
+                className="rounded-md bg-copper px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-white transition hover:bg-ember disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isSaving ? "Saving" : editingRecord ? "Update" : "Propose"}
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <form onSubmit={onCheck} className="space-y-2 border-b border-moss/10 bg-parchment/25 p-3">
+          <textarea
+            value={checkText}
+            onChange={(event) => onCheckTextChange(event.target.value)}
+            rows={3}
+            placeholder="Check a recap, reveal, or new idea against canon..."
+            className="w-full resize-none rounded-md border border-moss/20 bg-white px-3 py-2 text-sm leading-6 text-ink outline-none transition placeholder:text-moss/45 focus:border-copper focus:ring-2 focus:ring-copper/15"
+          />
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-moss/60">{isLoading ? "Loading continuity..." : status}</span>
+            <button
+              type="submit"
+              disabled={isChecking || !checkText.trim()}
+              className="rounded-md border border-moss/25 bg-moss px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-white transition hover:bg-ink disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isChecking ? "Checking" : "Check"}
+            </button>
+          </div>
+          {error && <p className="text-xs font-semibold text-ember">{error}</p>}
+          {checkResult && (
+            <div className="space-y-2">
+              {checkResult.warnings.slice(0, 4).map((warning, index) => (
+                <div key={`${warning.severity}-${index}`} className={`rounded-md border px-3 py-2 text-xs leading-5 ${
+                  warning.severity === "conflict"
+                    ? "border-ember/25 bg-ember/10 text-ember"
+                    : warning.severity === "warning"
+                      ? "border-copper/25 bg-copper/10 text-copper"
+                      : "border-moss/15 bg-white text-moss/75"
+                }`}>
+                  <p className="font-semibold uppercase tracking-[0.1em]">{warning.severity}</p>
+                  <p>{warning.reason}</p>
+                  {warning.record && <p className="mt-1 text-ink">{warning.record.title}</p>}
+                </div>
+              ))}
+            </div>
+          )}
+        </form>
+
+        <div className="divide-y divide-moss/10">
+          {groups.map((group) => (
+            <div key={group.key} className="p-3">
+              <div className="mb-2 flex items-center justify-between gap-3">
+                <p className="text-xs font-semibold uppercase tracking-[0.14em] text-copper">{group.title}</p>
+                <span className="rounded-full bg-mist px-2 py-0.5 text-xs font-semibold text-moss">{group.records.length}</span>
+              </div>
+              {group.records.length === 0 && <p className="text-sm leading-6 text-moss/55">No matching records.</p>}
+              <div className="space-y-2">
+                {group.records.slice(0, 6).map((record) => {
+                  const isUpdating = updatingRecordId === record.id;
+                  return (
+                    <article key={record.id} className="rounded-md border border-moss/10 bg-parchment/35 p-3">
+                      <div className="flex min-w-0 items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <h3 className="break-words text-sm font-semibold leading-5 text-ink">{record.title}</h3>
+                          <p className="mt-1 line-clamp-3 text-xs leading-5 text-moss/75">{record.body}</p>
+                        </div>
+                        <button type="button" onClick={() => onEdit(record)} className="shrink-0 text-[11px] font-semibold uppercase tracking-[0.12em] text-copper">
+                          Edit
+                        </button>
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        <EncounterMetaPill value={`${continuityLabel(record.status)} ${continuityLabel(record.type)}`} className="px-2 py-0.5 text-[10px] tracking-[0.08em]" />
+                        {record.occurredAtText && <EncounterMetaPill value={record.occurredAtText} className="px-2 py-0.5 text-[10px] tracking-[0.08em]" />}
+                        <EncounterMetaPill value={continuityLabel(record.sourceType)} className="px-2 py-0.5 text-[10px] tracking-[0.08em]" />
+                      </div>
+                      <div className="mt-3 flex flex-wrap justify-end gap-2">
+                        {record.status !== "canon" && (
+                          <button type="button" disabled={isUpdating} onClick={() => onAction(record.id, "canonize")} className="rounded-md border border-copper/30 bg-copper/10 px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-copper disabled:cursor-not-allowed disabled:opacity-50">
+                            Canonize
+                          </button>
+                        )}
+                        {record.status !== "resolved" && record.type !== "fact" && record.type !== "timeline_event" && (
+                          <button type="button" disabled={isUpdating} onClick={() => onAction(record.id, "resolve")} className="rounded-md border border-moss/20 bg-white px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-moss/75 disabled:cursor-not-allowed disabled:opacity-50">
+                            Resolve
+                          </button>
+                        )}
+                        <button type="button" disabled={isUpdating} onClick={() => onAction(record.id, "archive")} className="rounded-md border border-ember/25 bg-ember/10 px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-ember disabled:cursor-not-allowed disabled:opacity-50">
+                          Archive
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function continuityLabel(value: string) {
+  return splitCamelCase(value.replace(/_/g, " "));
+}
+
 const storyHookViews: Array<{ key: "open" | "active" | "resolved" | "dropped"; label: string; statuses: HookStatus[] }> = [
   { key: "open", label: "Open", statuses: ["open", "rumor", "lead"] },
   { key: "active", label: "Active", statuses: ["active"] },
@@ -4904,8 +5889,13 @@ function PartyCharacterCard({
     character.ancestry,
     character.classSummary
   ].filter(Boolean).join(" ");
-  const keySaves = character.savingThrowProficiencies.length ? character.savingThrowProficiencies.join(", ") : "Saves -";
-  const conditionLabel = character.conditions.length ? character.conditions.join(", ") : "No conditions";
+  const savingThrowProficiencies = Array.isArray(character.savingThrowProficiencies) ? character.savingThrowProficiencies : [];
+  const skillProficiencies = Array.isArray(character.skillProficiencies) ? character.skillProficiencies : [];
+  const languages = Array.isArray(character.languages) ? character.languages : [];
+  const senses = Array.isArray(character.senses) ? character.senses : [];
+  const conditions = Array.isArray(character.conditions) ? character.conditions : [];
+  const keySaves = savingThrowProficiencies.length ? savingThrowProficiencies.join(", ") : "Saves -";
+  const conditionLabel = conditions.length ? conditions.join(", ") : "No conditions";
   const detailsId = `party-details-${character.id}`;
 
   return (
@@ -4961,16 +5951,16 @@ function PartyCharacterCard({
 
           <div className="grid gap-2 text-xs">
             <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Saves:</span> {keySaves}</p>
-            {character.skillProficiencies.length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Skills:</span> {character.skillProficiencies.join(", ")}</p>}
-            {character.languages.length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Languages:</span> {character.languages.join(", ")}</p>}
-            {character.senses.length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Senses:</span> {character.senses.join(", ")}</p>}
+            {skillProficiencies.length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Skills:</span> {skillProficiencies.join(", ")}</p>}
+            {languages.length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Languages:</span> {languages.join(", ")}</p>}
+            {senses.length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Senses:</span> {senses.join(", ")}</p>}
             {character.spellcasting && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Spellcasting:</span> {character.spellcasting}</p>}
             {Object.keys(character.limitedResources ?? {}).length > 0 && <p className="rounded-md bg-parchment/80 px-3 py-2"><span className="font-semibold text-ink">Resources:</span> {resourceSummary(character.limitedResources)}</p>}
           </div>
 
-          {character.conditions.length > 0 && (
+          {conditions.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
-              {character.conditions.map((condition) => (
+              {conditions.map((condition) => (
                 <EncounterMetaPill key={condition} value={condition} />
               ))}
             </div>

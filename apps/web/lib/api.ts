@@ -92,6 +92,17 @@ export type PartyCharacterEvent = {
 
 export type CombatantType = "pc" | "npc" | "monster";
 
+export type CombatCondition = {
+  slug: string;
+  name: string;
+  ruleset: string | null;
+  version: string | null;
+  duration: string | null;
+  saveAbility: string | null;
+  saveDc: number | null;
+  notes: string | null;
+};
+
 export type Combatant = {
   id: string;
   combatId: string;
@@ -103,8 +114,14 @@ export type Combatant = {
   hpMax: number | null;
   tempHp: number | null;
   armorClass: number | null;
-  conditions: string[];
+  conditions: CombatCondition[];
   concentrating: boolean;
+  concentrationEffect: string | null;
+  concentrationStatus: "none" | "active" | "ended" | "broken" | string;
+  concentrationEndedAt: string | null;
+  deathSaveSuccesses: number | null;
+  deathSaveFailures: number | null;
+  deathSaveState: "dying" | "stable" | "dead" | null | string;
   notes: string | null;
   sourceType: string | null;
   sourceId: string | null;
@@ -136,8 +153,13 @@ export type CombatantInput = {
   hpMax?: number | null;
   tempHp?: number | null;
   armorClass?: number | null;
-  conditions?: string[];
+  conditions?: CombatCondition[];
   concentrating?: boolean;
+  concentrationEffect?: string | null;
+  concentrationStatus?: "none" | "active" | "ended" | "broken" | string | null;
+  deathSaveSuccesses?: number | null;
+  deathSaveFailures?: number | null;
+  deathSaveState?: "dying" | "stable" | "dead" | string | null;
   notes?: string | null;
   sourceType?: string | null;
   sourceId?: string | null;
@@ -265,6 +287,7 @@ export type StructuredOutputType =
   | "quest"
   | "location"
   | "encounter"
+  | "continuity"
   | "session_summary"
   | "initiative_order"
   | "dice_roll";
@@ -351,6 +374,64 @@ export type RulesSearchResponse = {
   matches: RulesSearchMatch[];
 };
 
+export type RuleEntity = {
+  id: string;
+  sourceId: string;
+  ruleset: string;
+  version: string;
+  entityType: "action" | "bonus_action" | "reaction" | "condition" | "rule_concept" | string;
+  name: string;
+  slug: string;
+  summary: string;
+  body: string;
+  sourcePath: string | null;
+  sourceHeading: string | null;
+  sourceChunkId: string | null;
+  metadata: Record<string, unknown>;
+  citation: Citation;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type RuleMonster = {
+  id: string;
+  sourceId: string;
+  ruleset: string;
+  version: string;
+  slug: string;
+  name: string;
+  size: string | null;
+  type: string | null;
+  subtype: string | null;
+  alignment: string | null;
+  armorClass: number | null;
+  hitPoints: number | null;
+  hitDice: string | null;
+  speed: Record<string, unknown>;
+  abilityScores: Record<string, unknown>;
+  savingThrows: Record<string, unknown>;
+  skills: Record<string, unknown>;
+  damageVulnerabilities: unknown[];
+  damageResistances: unknown[];
+  damageImmunities: unknown[];
+  conditionImmunities: unknown[];
+  senses: Record<string, unknown>;
+  languages: string | null;
+  challengeRating: string | null;
+  xp: number | null;
+  proficiencyBonus: number | null;
+  traits: Array<{ name?: string; description?: string }>;
+  actions: Array<{ name?: string; description?: string }>;
+  reactions: Array<{ name?: string; description?: string }>;
+  legendaryActions: Array<{ name?: string; description?: string }>;
+  sourcePath: string | null;
+  sourceChunkId: string | null;
+  metadata: Record<string, unknown>;
+  citation: Citation;
+  createdAt: string;
+  updatedAt: string;
+};
+
 export type RulesIngestResponse = {
   sourceId: string;
   ruleset: string;
@@ -358,6 +439,8 @@ export type RulesIngestResponse = {
   documentCount: number;
   chunkCount: number;
   changedDocumentCount: number;
+  entityCount: number;
+  monsterCount: number;
   embeddingModel: string;
   mockEmbeddings: boolean;
 };
@@ -461,6 +544,70 @@ export type CampaignMemory = {
   hooks: MemoryHook[];
 };
 
+export type ContinuityRecordType =
+  | "fact"
+  | "timeline_event"
+  | "hook"
+  | "rumor"
+  | "theory"
+  | "faction_development"
+  | "retcon"
+  | "contradiction";
+
+export type ContinuityStatus = "proposed" | "canon" | "contradicted" | "resolved" | "archived";
+export type ContinuitySourceType = "manual" | "chat" | "session_summary" | "structured_card" | "import";
+
+export type ContinuityRecord = {
+  id: string;
+  campaignId: string;
+  clientOwnerId: string;
+  type: ContinuityRecordType;
+  title: string;
+  body: string;
+  status: ContinuityStatus;
+  occurredAtText: string | null;
+  sessionId: string | null;
+  relatedEntityType: string | null;
+  relatedEntityId: string | null;
+  sourceType: ContinuitySourceType;
+  sourceRef: string | null;
+  confidence: number | null;
+  tags: string[];
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
+};
+
+export type ContinuityRecordInput = {
+  type: ContinuityRecordType | string;
+  title: string;
+  body: string;
+  status?: ContinuityStatus | string | null;
+  occurredAtText?: string | null;
+  sessionId?: string | null;
+  relatedEntityType?: string | null;
+  relatedEntityId?: string | null;
+  sourceType?: ContinuitySourceType | string | null;
+  sourceRef?: string | null;
+  confidence?: number | null;
+  tags?: string[];
+  metadata?: Record<string, unknown> | null;
+};
+
+export type ContinuityWarning = {
+  severity: "info" | "warning" | "conflict" | string;
+  reason: string;
+  matchedTerms: string[];
+  matchedDates: string[];
+  record: ContinuityRecord | null;
+};
+
+export type ContinuityCheckResponse = {
+  text: string;
+  warnings: ContinuityWarning[];
+};
+
 export type SessionSummaryResponse = {
   session: Session;
   summary: {
@@ -548,6 +695,63 @@ function friendlyError(message: string, fallback: string) {
   return message || fallback;
 }
 
+function normalizePartyCharacter(value: PartyCharacter): PartyCharacter {
+  return {
+    ...value,
+    savingThrowProficiencies: Array.isArray(value.savingThrowProficiencies) ? value.savingThrowProficiencies : [],
+    skillProficiencies: Array.isArray(value.skillProficiencies) ? value.skillProficiencies : [],
+    languages: Array.isArray(value.languages) ? value.languages : [],
+    senses: Array.isArray(value.senses) ? value.senses : [],
+    limitedResources: value.limitedResources && typeof value.limitedResources === "object" && !Array.isArray(value.limitedResources) ? value.limitedResources : {},
+    conditions: Array.isArray(value.conditions) ? value.conditions : [],
+    metadata: value.metadata && typeof value.metadata === "object" && !Array.isArray(value.metadata) ? value.metadata : {}
+  };
+}
+
+function normalizeCombatCondition(value: unknown): CombatCondition | null {
+  if (typeof value === "string") {
+    const name = value.trim();
+    if (!name) return null;
+    return { slug: slugify(name), name, ruleset: "dnd5e", version: "latest", duration: null, saveAbility: null, saveDc: null, notes: null };
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const item = value as Record<string, unknown>;
+  const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : typeof item.slug === "string" ? item.slug.replace(/[-_]+/g, " ") : "";
+  if (!name.trim()) return null;
+  return {
+    slug: typeof item.slug === "string" && item.slug.trim() ? slugify(item.slug) : slugify(name),
+    name,
+    ruleset: typeof item.ruleset === "string" ? item.ruleset : "dnd5e",
+    version: typeof item.version === "string" ? item.version : "latest",
+    duration: typeof item.duration === "string" && item.duration.trim() ? item.duration.trim() : null,
+    saveAbility: typeof item.saveAbility === "string" && item.saveAbility.trim() ? item.saveAbility.trim() : null,
+    saveDc: typeof item.saveDc === "number" ? item.saveDc : null,
+    notes: typeof item.notes === "string" && item.notes.trim() ? item.notes.trim() : null
+  };
+}
+
+function normalizeCombat(value: Combat): Combat {
+  return {
+    ...value,
+    combatants: Array.isArray(value.combatants)
+      ? value.combatants.map((combatant) => ({
+          ...combatant,
+          conditions: Array.isArray(combatant.conditions) ? combatant.conditions.map(normalizeCombatCondition).filter((condition): condition is CombatCondition => Boolean(condition)) : [],
+          concentrationStatus: combatant.concentrationStatus ?? (combatant.concentrating ? "active" : "none"),
+          concentrationEffect: combatant.concentrationEffect ?? null,
+          concentrationEndedAt: combatant.concentrationEndedAt ?? null,
+          deathSaveSuccesses: combatant.deathSaveSuccesses ?? null,
+          deathSaveFailures: combatant.deathSaveFailures ?? null,
+          deathSaveState: combatant.deathSaveState ?? null
+        }))
+      : []
+  };
+}
+
+function slugify(value: string): string {
+  return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "condition";
+}
+
 export async function getCampaigns(): Promise<Campaign[]> {
   const response = await apiFetch("/api/campaigns", { cache: "no-store" });
   if (!response.ok) {
@@ -625,7 +829,8 @@ export async function getParty(campaignId: string): Promise<PartyCharacter[]> {
   if (!response.ok) {
     throw new Error("DNDMind could not load the party. Refresh the page and try again.");
   }
-  return response.json();
+  const value = await response.json();
+  return Array.isArray(value) ? value.map(normalizePartyCharacter) : [];
 }
 
 export async function createPartyCharacter(campaignId: string, input: PartyCharacterInput): Promise<PartyCharacter> {
@@ -637,7 +842,7 @@ export async function createPartyCharacter(campaignId: string, input: PartyChara
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not add that character. Please try again."));
   }
-  return response.json();
+  return normalizePartyCharacter(await response.json());
 }
 
 export async function updatePartyCharacter(campaignId: string, characterId: string, input: PartyCharacterInput): Promise<PartyCharacter> {
@@ -649,7 +854,7 @@ export async function updatePartyCharacter(campaignId: string, characterId: stri
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not save that character. Please try again."));
   }
-  return response.json();
+  return normalizePartyCharacter(await response.json());
 }
 
 export async function deletePartyCharacter(campaignId: string, characterId: string): Promise<void> {
@@ -675,7 +880,7 @@ export async function updatePartyCharacterHp(input: {
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not update HP. Please try again."));
   }
-  return response.json();
+  return normalizePartyCharacter(await response.json());
 }
 
 export async function updatePartyCharacterLevel(input: {
@@ -692,7 +897,7 @@ export async function updatePartyCharacterLevel(input: {
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not update the level. Please try again."));
   }
-  return response.json();
+  return normalizePartyCharacter(await response.json());
 }
 
 export async function createPartyCharacterEvent(input: {
@@ -739,7 +944,7 @@ export async function getActiveCombat(campaignId: string, sessionId?: string | n
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not load active combat. Please try again."));
   }
-  return response.json();
+  return normalizeCombat(await response.json());
 }
 
 export async function startCombat(campaignId: string, input: { sessionId?: string | null; name?: string | null }): Promise<Combat> {
@@ -751,7 +956,7 @@ export async function startCombat(campaignId: string, input: { sessionId?: strin
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not start combat. Please try again."));
   }
-  return response.json();
+  return normalizeCombat(await response.json());
 }
 
 export async function addCombatant(combatId: string, input: CombatantInput): Promise<Combat> {
@@ -763,7 +968,7 @@ export async function addCombatant(combatId: string, input: CombatantInput): Pro
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not add that combatant. Please try again."));
   }
-  return response.json();
+  return normalizeCombat(await response.json());
 }
 
 export async function updateCombatant(combatantId: string, input: CombatantInput): Promise<Combat> {
@@ -775,7 +980,7 @@ export async function updateCombatant(combatantId: string, input: CombatantInput
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not update that combatant. Please try again."));
   }
-  return response.json();
+  return normalizeCombat(await response.json());
 }
 
 export async function nextCombatTurn(combatId: string): Promise<Combat> {
@@ -783,7 +988,7 @@ export async function nextCombatTurn(combatId: string): Promise<Combat> {
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not advance combat. Please try again."));
   }
-  return response.json();
+  return normalizeCombat(await response.json());
 }
 
 export async function previousCombatTurn(combatId: string): Promise<Combat> {
@@ -791,7 +996,7 @@ export async function previousCombatTurn(combatId: string): Promise<Combat> {
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not rewind combat. Please try again."));
   }
-  return response.json();
+  return normalizeCombat(await response.json());
 }
 
 export async function endCombat(combatId: string): Promise<Combat> {
@@ -799,7 +1004,7 @@ export async function endCombat(combatId: string): Promise<Combat> {
   if (!response.ok) {
     throw new Error(await apiErrorMessage(response, "DNDMind could not end combat. Please try again."));
   }
-  return response.json();
+  return normalizeCombat(await response.json());
 }
 
 export async function getEncounters(campaignId: string): Promise<EncounterPlan[]> {
@@ -967,6 +1172,79 @@ function normalizeCampaignMemory(value: unknown): CampaignMemory {
   };
 }
 
+export async function getContinuityRecords(campaignId: string): Promise<ContinuityRecord[]> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/continuity`, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error("DNDMind could not load campaign continuity. Refresh the page and try again.");
+  }
+  const value = await response.json();
+  return Array.isArray(value) ? value : [];
+}
+
+export async function createContinuityRecord(campaignId: string, input: ContinuityRecordInput): Promise<{ id: string; record: ContinuityRecord }> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/continuity`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not save that continuity record. Please try again."));
+  }
+  return response.json();
+}
+
+export async function updateContinuityRecord(campaignId: string, recordId: string, input: ContinuityRecordInput): Promise<{ id: string; record: ContinuityRecord }> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/continuity/${recordId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not update that continuity record. Please try again."));
+  }
+  return response.json();
+}
+
+export async function canonizeContinuityRecord(campaignId: string, recordId: string): Promise<{ id: string; record: ContinuityRecord }> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/continuity/${recordId}/canonize`, { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not canonize that continuity record. Please try again."));
+  }
+  return response.json();
+}
+
+export async function resolveContinuityRecord(campaignId: string, recordId: string, note?: string): Promise<{ id: string; record: ContinuityRecord }> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/continuity/${recordId}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ note: note ?? null })
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not resolve that continuity record. Please try again."));
+  }
+  return response.json();
+}
+
+export async function archiveContinuityRecord(campaignId: string, recordId: string): Promise<{ id: string; record: ContinuityRecord }> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/continuity/${recordId}/archive`, { method: "POST" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not archive that continuity record. Please try again."));
+  }
+  return response.json();
+}
+
+export async function checkContinuity(campaignId: string, input: { text?: string | null; recordIds?: string[] }): Promise<ContinuityCheckResponse> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/continuity/check`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not check continuity. Please try again."));
+  }
+  return response.json();
+}
+
 export async function getDocuments(campaignId: string): Promise<KnowledgeDocument[]> {
   const response = await apiFetch(`/api/campaigns/${campaignId}/documents`, { cache: "no-store" });
   if (!response.ok) {
@@ -1090,6 +1368,121 @@ export async function searchRules(input: {
   }
 
   return response.json();
+}
+
+export async function getRuleEntities(input: {
+  ruleset?: string | null;
+  version?: string | null;
+  entityType?: string | null;
+  q?: string | null;
+} = {}): Promise<RuleEntity[]> {
+  const params = new URLSearchParams();
+  if (input.ruleset) params.set("ruleset", input.ruleset);
+  if (input.version) params.set("version", input.version);
+  if (input.entityType) params.set("entityType", input.entityType);
+  if (input.q) params.set("q", input.q);
+  const query = params.toString();
+  const response = await apiFetch(`/api/rules/entities${query ? `?${query}` : ""}`, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not load rule references. Please try again."));
+  }
+  const value = await response.json();
+  return Array.isArray(value) ? value : [];
+}
+
+export async function getRuleConditions(): Promise<RuleEntity[]> {
+  const response = await apiFetch("/api/rules/conditions", { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not load rule conditions. Please try again."));
+  }
+  const value = await response.json();
+  return Array.isArray(value) ? value : [];
+}
+
+export async function getRuleActions(): Promise<RuleEntity[]> {
+  const response = await apiFetch("/api/rules/actions", { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not load rule actions. Please try again."));
+  }
+  const value = await response.json();
+  return Array.isArray(value) ? value : [];
+}
+
+export async function searchMonsters(input: {
+  q?: string | null;
+  challengeRatingMin?: string | null;
+  challengeRatingMax?: string | null;
+  type?: string | null;
+  size?: string | null;
+  ruleset?: string | null;
+  version?: string | null;
+} = {}): Promise<RuleMonster[]> {
+  const params = new URLSearchParams();
+  if (input.q) params.set("q", input.q);
+  if (input.challengeRatingMin) params.set("challengeRatingMin", input.challengeRatingMin);
+  if (input.challengeRatingMax) params.set("challengeRatingMax", input.challengeRatingMax);
+  if (input.type) params.set("type", input.type);
+  if (input.size) params.set("size", input.size);
+  if (input.ruleset) params.set("ruleset", input.ruleset);
+  if (input.version) params.set("version", input.version);
+  const query = params.toString();
+  const response = await apiFetch(`/api/rules/monsters${query ? `?${query}` : ""}`, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not search SRD monsters. Please try again."));
+  }
+  const value = await response.json();
+  return Array.isArray(value) ? value : [];
+}
+
+export async function getMonster(slug: string, input: { ruleset?: string | null; version?: string | null } = {}): Promise<RuleMonster> {
+  const params = new URLSearchParams();
+  if (input.ruleset) params.set("ruleset", input.ruleset);
+  if (input.version) params.set("version", input.version);
+  const query = params.toString();
+  const response = await apiFetch(`/api/rules/monsters/${encodeURIComponent(slug)}${query ? `?${query}` : ""}`, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not load that SRD monster. Please try again."));
+  }
+  return response.json();
+}
+
+export async function addMonsterToEncounter(campaignId: string, encounterId: string, input: {
+  monsterSlug: string;
+  ruleset?: string | null;
+  version?: string | null;
+  quantity?: number | null;
+  hpOverride?: number | null;
+  notes?: string | null;
+}): Promise<EncounterPlan> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/encounters/${encounterId}/monsters`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not add that monster to the encounter. Please try again."));
+  }
+  return response.json();
+}
+
+export async function addMonsterToCombat(campaignId: string, combatId: string, input: {
+  monsterSlug: string;
+  ruleset?: string | null;
+  version?: string | null;
+  quantity?: number | null;
+  hpOverride?: number | null;
+  initiative?: number | null;
+  notes?: string | null;
+}): Promise<Combat> {
+  const response = await apiFetch(`/api/campaigns/${campaignId}/combats/${combatId}/monsters`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+  if (!response.ok) {
+    throw new Error(await apiErrorMessage(response, "DNDMind could not add that monster to combat. Please try again."));
+  }
+  return normalizeCombat(await response.json());
 }
 
 export async function ingestRules(input: {

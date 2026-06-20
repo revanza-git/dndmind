@@ -5,7 +5,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 import psycopg
 
 from app.orchestration.gemini_provider import real_campaign_recap, real_chat_response, real_prompt_suggestion, real_session_summary
@@ -87,6 +87,17 @@ class PartyCharacter(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class CombatCondition(BaseModel):
+    slug: str
+    name: str
+    ruleset: str | None = None
+    version: str | None = None
+    duration: str | None = None
+    saveAbility: str | None = None
+    saveDc: int | None = None
+    notes: str | None = None
+
+
 class Combatant(BaseModel):
     id: UUID
     combatId: UUID
@@ -98,12 +109,33 @@ class Combatant(BaseModel):
     hpMax: int | None = None
     tempHp: int | None = None
     armorClass: int | None = None
-    conditions: list[str] = Field(default_factory=list)
+    conditions: list[CombatCondition] = Field(default_factory=list)
     concentrating: bool = False
+    concentrationEffect: str | None = None
+    concentrationStatus: str = "none"
+    concentrationEndedAt: str | None = None
+    deathSaveSuccesses: int | None = None
+    deathSaveFailures: int | None = None
+    deathSaveState: str | None = None
     notes: str | None = None
     sourceType: str | None = None
     sourceId: UUID | None = None
     sourceMetadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("conditions", mode="before")
+    @classmethod
+    def _normalize_conditions(cls, value: Any) -> list[Any]:
+        if not isinstance(value, list):
+            return []
+        normalized = []
+        for item in value:
+            if isinstance(item, str):
+                name = item.strip()
+                if name:
+                    normalized.append({"slug": re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-"), "name": name, "ruleset": "dnd5e", "version": "latest"})
+            else:
+                normalized.append(item)
+        return normalized
 
 
 class ActiveCombat(BaseModel):
@@ -131,6 +163,25 @@ class ChatSession(BaseModel):
     status: str = "active"
 
 
+class ContinuityRecord(BaseModel):
+    id: UUID
+    campaignId: UUID
+    clientOwnerId: str | None = None
+    type: str
+    title: str
+    body: str
+    status: str = "proposed"
+    occurredAtText: str | None = None
+    sessionId: UUID | None = None
+    relatedEntityType: str | None = None
+    relatedEntityId: UUID | None = None
+    sourceType: str = "manual"
+    sourceRef: str | None = None
+    confidence: float | None = None
+    tags: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
 class ChatRequest(BaseModel):
     campaignId: UUID
     conversationId: UUID
@@ -142,6 +193,7 @@ class ChatRequest(BaseModel):
     party: list[PartyCharacter] = Field(default_factory=list)
     session: ChatSession | None = None
     activeCombat: ActiveCombat | None = None
+    continuity: list[ContinuityRecord] = Field(default_factory=list)
 
 
 class ChatResponse(BaseModel):
@@ -189,6 +241,23 @@ class RulesSearchResponse(BaseModel):
     matches: list[RulesSearchMatch] = Field(default_factory=list)
 
 
+class RuleEntity(BaseModel):
+    id: str
+    sourceId: str
+    ruleset: str
+    version: str
+    entityType: str
+    name: str
+    slug: str
+    summary: str
+    body: str
+    sourcePath: str | None = None
+    sourceHeading: str | None = None
+    sourceChunkId: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    citation: dict[str, Any]
+
+
 class RulesIngestRequest(BaseModel):
     importPath: str | None = None
     ruleset: str | None = None
@@ -206,6 +275,8 @@ class RulesIngestResponse(BaseModel):
     documentCount: int
     chunkCount: int
     changedDocumentCount: int
+    entityCount: int = 0
+    monsterCount: int = 0
     embeddingModel: str
     mockEmbeddings: bool
 
@@ -762,13 +833,20 @@ def mock_chat_response(request: ChatRequest) -> ChatResponse:
     tool_calls, citations, structured_output = run_mock_tool_loop(request)
     structured_output = build_mock_structured_output(request, tool_calls) or structured_output
     suggested_actions = build_suggested_actions(structured_output)
+    continuity_suggestions = _continuity_suggested_actions(request)
+    if continuity_suggestions:
+        suggested_actions = continuity_suggestions
     tool_section = _format_tool_section(tool_calls)
     structured_section = _format_structured_section(structured_output)
     party_section = f"Party snapshot: {party_line}.\n\n" if party_line is not None else ""
     combat_section = _format_combat_section(request.activeCombat, request.message)
+    continuity_section = _format_continuity_section(request)
     tone_section = _format_campaign_tone_section(request)
     party_fact_answer = _party_fact_answer(request)
+    continuity_answer = _continuity_fact_answer(request)
     fact_prefix = f"{party_fact_answer}\n\n" if party_fact_answer else ""
+    if continuity_answer:
+        fact_prefix += f"{continuity_answer}\n\n"
 
     answer = (
         f"{fact_prefix}"
@@ -778,7 +856,8 @@ def mock_chat_response(request: ChatRequest) -> ChatResponse:
         f"Available context: {', '.join(enabled_context) if enabled_context else 'none'}.\n"
         f"{party_section}"
         f"{combat_section}"
-        "Confirmed memory and rules results are treated as established context. Creative suggestions should build on them without replacing them."
+        f"{continuity_section}"
+        "Canon continuity records are the curated truth layer. Rumors, theories, and AI suggestions stay separate until the DM canonizes them."
         f"{tool_section}"
         f"{structured_section}"
     )
@@ -792,6 +871,107 @@ def mock_chat_response(request: ChatRequest) -> ChatResponse:
         structuredOutput=structured_output,
         suggestedActions=suggested_actions,
     )
+
+
+def _format_continuity_section(request: ChatRequest) -> str:
+    if not request.context.useCampaignMemory or not request.continuity:
+        return ""
+
+    groups = [
+        ("Established canon", lambda record: record.status == "canon" and record.type in {"fact", "timeline_event", "faction_development"}),
+        ("Unresolved hooks", lambda record: record.type == "hook" and record.status not in {"resolved", "archived"}),
+        ("Active rumors and theories", lambda record: record.type in {"rumor", "theory"} and record.status not in {"resolved", "archived"}),
+        ("Retcons", lambda record: record.type == "retcon" and record.status != "archived"),
+        ("Contradictions and warnings", lambda record: record.type == "contradiction" or record.status == "contradicted"),
+    ]
+    lines: list[str] = []
+    for label, predicate in groups:
+        matches = [record for record in request.continuity if predicate(record)][:5]
+        if not matches:
+            continue
+        lines.append(label + ":")
+        for record in matches:
+            timing = f" ({record.occurredAtText})" if record.occurredAtText else ""
+            lines.append(f"- [{record.status}/{record.type}]{timing} {record.title}: {_compact_text(record.body, 180)}")
+    if not lines:
+        return ""
+    return "Continuity context:\n" + "\n".join(lines) + "\n\n"
+
+
+def _continuity_fact_answer(request: ChatRequest) -> str | None:
+    lower = request.message.lower()
+    if not request.continuity or not any(term in lower for term in ["canon", "continuity", "established", "unresolved hook", "rumor", "theory", "consistent"]):
+        return None
+
+    matching = _matching_continuity_records(request)
+    if "consistent" in lower or "canon" in lower:
+        canon = [record for record in matching if record.status == "canon"]
+        speculative = [record for record in matching if record.type in {"rumor", "theory"} or record.status == "proposed"]
+        if not matching:
+            return "Continuity check: I do not see a matching continuity record in the supplied context. Treat any answer as a proposal, not canon."
+        lines = ["Continuity check:"]
+        if canon:
+            lines.append("Canon anchors: " + "; ".join(f"{record.title} - {_compact_text(record.body, 120)}" for record in canon[:4]) + ".")
+        if speculative:
+            lines.append("Not canon yet: " + "; ".join(f"{record.title} ({record.status}/{record.type})" for record in speculative[:4]) + ".")
+        return " ".join(lines)
+
+    if "unresolved hook" in lower or "hooks" in lower:
+        hooks = [record for record in matching if record.type == "hook" and record.status not in {"resolved", "archived"}]
+        if hooks:
+            return "Unresolved continuity hooks: " + "; ".join(f"{record.title} - {_compact_text(record.body, 120)}" for record in hooks[:5]) + "."
+
+    established = [record for record in matching if record.status == "canon"]
+    if established:
+        return "Established continuity: " + "; ".join(f"{record.title} - {_compact_text(record.body, 120)}" for record in established[:5]) + "."
+    return None
+
+
+def _matching_continuity_records(request: ChatRequest) -> list[ContinuityRecord]:
+    tokens = set(re.findall(r"[a-z][a-z0-9']{3,}", request.message.lower()))
+    stop = {"what", "about", "canon", "campaign", "continuity", "established", "involve", "involves", "this", "that", "with"}
+    tokens = {token for token in tokens if token not in stop}
+    if not tokens:
+        return request.continuity[:8]
+    matches = []
+    for record in request.continuity:
+        haystack = " ".join([record.title, record.body, record.relatedEntityType or "", " ".join(record.tags)]).lower()
+        score = sum(1 for token in tokens if token in haystack)
+        if score:
+            matches.append((score, record))
+    return [record for _, record in sorted(matches, key=lambda item: (-item[0], item[1].title))[:8]]
+
+
+def _continuity_suggested_actions(request: ChatRequest) -> list[dict[str, Any]]:
+    lower = request.message.lower()
+    if not any(term in lower for term in ["proposed canon", "canon records", "continuity records", "turn this session recap", "turn this recap"]):
+        return []
+    text = request.session.summary if request.session and request.session.summary else request.message
+    title_seed = _compact_text(text, 48) or "Proposed continuity"
+    records = [
+        {
+            "type": "fact",
+            "title": f"Proposed fact: {title_seed}",
+            "body": text,
+            "status": "proposed",
+            "sourceType": "chat",
+            "confidence": 0.5,
+            "tags": [],
+            "metadata": {"aiSuggested": True},
+        }
+    ]
+    return [
+        {
+            "label": "Save Proposed Continuity",
+            "action": "saveContinuity",
+            "payload": {"records": records},
+        }
+    ]
+
+
+def _compact_text(value: str | None, max_length: int) -> str:
+    compact = re.sub(r"\s+", " ", value or "").strip()
+    return compact if len(compact) <= max_length else compact[:max_length].rstrip() + "..."
 
 
 def _format_combat_section(combat: ActiveCombat | None, message: str) -> str:
@@ -847,7 +1027,7 @@ def _combat_rules_citations(question: str) -> list[dict[str, Any]]:
 def _looks_like_combat_rules_question(question: str) -> bool:
     return bool(
         re.search(
-            r"\b(condition|conditions|concentration|action economy|action|bonus action|reaction|movement|grapple|restrained|poisoned|stunned|prone|incapacitated)\b",
+            r"\b(condition|conditions|concentration|death saves?|action economy|action|bonus action|reaction|opportunity attack|cover|advantage|disadvantage|movement|grapple|restrained|poisoned|stunned|prone|incapacitated)\b",
             question,
             re.IGNORECASE,
         )
@@ -871,11 +1051,23 @@ def _format_combatant_snapshot(combatant: Combatant, is_current: bool = False) -
         if combatant.tempHp:
             hp += f" +{combatant.tempHp} temp"
     ac = f", AC {combatant.armorClass}" if combatant.armorClass is not None else ""
-    conditions = f", conditions: {', '.join(combatant.conditions)}" if combatant.conditions else ""
-    concentration = ", concentrating" if combatant.concentrating else ""
+    condition_names = [condition.name for condition in combatant.conditions]
+    conditions = f", conditions: {', '.join(condition_names)}" if condition_names else ""
+    if combatant.concentrating:
+        effect = f" on {combatant.concentrationEffect}" if combatant.concentrationEffect else ""
+        concentration = f", concentrating{effect}"
+    elif combatant.concentrationStatus in {"ended", "broken"}:
+        concentration = f", concentration {combatant.concentrationStatus}"
+    else:
+        concentration = ""
+    death = ""
+    if combatant.combatantType == "pc" and (combatant.deathSaveSuccesses is not None or combatant.deathSaveFailures is not None or combatant.deathSaveState):
+        death = f", death saves {combatant.deathSaveSuccesses or 0}/{combatant.deathSaveFailures or 0}"
+        if combatant.deathSaveState:
+            death += f" {combatant.deathSaveState}"
     marker = "current: " if is_current else ""
     initiative = f" init {combatant.initiative}" if combatant.initiative is not None else " init unset"
-    return f"{marker}{combatant.name} ({combatant.combatantType},{initiative}{hp}{ac}{conditions}{concentration})"
+    return f"{marker}{combatant.name} ({combatant.combatantType},{initiative}{hp}{ac}{conditions}{concentration}{death})"
 
 
 def _suggest_monster_action(combatant: Combatant, combat: ActiveCombat, message: str) -> str:
@@ -883,7 +1075,9 @@ def _suggest_monster_action(combatant: Combatant, combat: ActiveCombat, message:
         return ""
 
     metadata = combatant.sourceMetadata or {}
-    actions = metadata.get("actions") if isinstance(metadata.get("actions"), list) else []
+    monster_metadata = metadata.get("monster") if isinstance(metadata.get("monster"), dict) else {}
+    actions = metadata.get("actions") if isinstance(metadata.get("actions"), list) else monster_metadata.get("actions") if isinstance(monster_metadata.get("actions"), list) else []
+    traits = metadata.get("traits") if isinstance(metadata.get("traits"), list) else monster_metadata.get("traits") if isinstance(monster_metadata.get("traits"), list) else []
     action_names: list[str] = []
     for action in actions:
         if isinstance(action, dict):
@@ -894,6 +1088,11 @@ def _suggest_monster_action(combatant: Combatant, combat: ActiveCombat, message:
             action_name = ""
         if action_name:
             action_names.append(action_name)
+    trait_names = [
+        str(trait.get("name") or "").strip()
+        for trait in traits
+        if isinstance(trait, dict) and str(trait.get("name") or "").strip()
+    ]
     wounded_pcs = [
         target for target in combat.combatants
         if target.combatantType == "pc" and target.hpCurrent is not None and target.hpMax and target.hpCurrent <= max(1, target.hpMax // 2)
@@ -902,7 +1101,9 @@ def _suggest_monster_action(combatant: Combatant, combat: ActiveCombat, message:
     target = wounded_pcs[0] if wounded_pcs else frontline
     action = action_names[0] if action_names else _fallback_monster_action(combatant.name, message)
     target_text = f" against {target.name}" if target else ""
-    return f"{combatant.name} uses {action}{target_text}, then repositions to pressure the party without changing the tracked state automatically."
+    trait_text = f" Lean on {trait_names[0]} when it changes positioning or action economy." if trait_names else ""
+    dangerous = f" Dangerous abilities to watch: {', '.join(action_names[:3] + trait_names[:2])}." if ("dangerous" in message.lower() or "summarize" in message.lower()) and (action_names or trait_names) else ""
+    return f"{combatant.name} uses {action}{target_text}, then repositions to pressure the party without changing the tracked state automatically.{trait_text}{dangerous}"
 
 
 def _fallback_monster_action(name: str, message: str) -> str:

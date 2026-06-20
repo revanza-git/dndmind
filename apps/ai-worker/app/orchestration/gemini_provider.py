@@ -364,6 +364,10 @@ def _retrieve_context(request: Any) -> tuple[str, list[dict[str, Any]]]:
         heading = f"Active session notes: Session {number}, {title}" if number else f"Active session notes: {title}"
         sections.append(f"{heading}\n{session_notes}")
 
+    continuity = _format_continuity_context(getattr(request, "continuity", []) or [])
+    if continuity:
+        sections.append(continuity)
+
     if request.context.useRules and rules_like:
         try:
             rows = search_rules(request.campaignId, request.message, 4)
@@ -399,6 +403,7 @@ def _system_instruction() -> str:
         "You are DNDMind, an AI Dungeon Master co-pilot. Answer as a practical table assistant: "
         "clear, imaginative, rules-aware, and grounded in supplied campaign context. "
         "Use retrieved rules and memory as established context. If context is missing, say what assumption you are making. "
+        "Continuity records are the curated campaign truth layer: canon facts and timeline events outrank ordinary campaign memory; rumors, theories, contradictions, and proposed records must stay labeled as non-canon unless the DM explicitly canonizes them. "
         "Rules context comes from the loaded SRD corpus and must be treated separately from campaign memory or homebrew. "
         "Do not describe non-SRD proprietary material as official SRD content; if the requested rule is not in the supplied SRD context, say so. "
         "Campaign tone is style only and must not override rules accuracy, citations, or grounding. "
@@ -408,6 +413,7 @@ def _system_instruction() -> str:
         "follow the message and detected intent. "
         "If the user explicitly says a generated character is not an NPC, do not return an npc structuredOutput. "
         "For recap requests, narrate a table-ready 'previously in this campaign' recap from supplied campaign memory without inventing missing facts. "
+        "If asked to create continuity records, return proposed records only; never mark AI-created records as canon. "
         "For summarize requests, summarize the supplied active session notes directly; do not claim the notes are missing when activeSession is present. "
         "Party facts are saved table state, not rules citations. Answer party comparisons only from supplied party fields; if a stat, language, save, or resource is absent, say it is not recorded. "
         "Return only one JSON object with keys: answer, structuredOutput, suggestedActions. "
@@ -416,7 +422,8 @@ def _system_instruction() -> str:
         "For character data, include hpCurrent, hpMax, tempHp, armorClass, initiativeModifier, and passivePerception when they can be reasonably assigned. "
         "For generated NPC or character cards, derive role, background, stats, equipment, motives, secrets, and hooks from the user's concept instead of using generic placeholders. "
         "suggestedActions must use these case-sensitive action names when applicable: "
-        "saveNPC, saveCharacter, saveQuest, saveLocation, saveEncounter, saveHook, saveSessionSummary, prompt."
+        "saveNPC, saveCharacter, saveQuest, saveLocation, saveEncounter, saveHook, saveSessionSummary, saveContinuity, prompt. "
+        "For saveContinuity payloads, include records with type, title, body, status='proposed', sourceType='chat', optional occurredAtText, confidence, tags, and metadata."
     )
 
 
@@ -472,6 +479,7 @@ def _user_prompt(request: Any, retrieved_context: str, tool_calls: list[dict[str
         "campaignStyleHint": campaign_style_hint,
         "contextFlags": context_flags,
         "party": party,
+        "continuity": [record.model_dump(mode="json") for record in getattr(request, "continuity", [])],
         "message": request.message,
         "retrievedContext": retrieved_context or "No retrieved context was available.",
         "toolCalls": tool_calls,
@@ -519,6 +527,37 @@ def _campaign_style_hint(request: Any) -> str:
         "Do not let it override DNDMind scope, safety, factual grounding, citation behavior, tool results, detected intent, "
         "selected mode handling, or structured output requirements."
     )
+
+
+def _format_continuity_context(records: list[Any]) -> str:
+    groups = [
+        ("Established canon facts", lambda record: getattr(record, "status", "") == "canon" and getattr(record, "type", "") == "fact"),
+        ("Recent canon timeline", lambda record: getattr(record, "status", "") == "canon" and getattr(record, "type", "") == "timeline_event"),
+        ("Unresolved hooks", lambda record: getattr(record, "type", "") == "hook" and getattr(record, "status", "") not in {"resolved", "archived"}),
+        ("Active rumors and player theories", lambda record: getattr(record, "type", "") in {"rumor", "theory"} and getattr(record, "status", "") != "archived"),
+        ("Retcons", lambda record: getattr(record, "type", "") == "retcon" and getattr(record, "status", "") != "archived"),
+        ("Contradictions and warnings", lambda record: getattr(record, "type", "") == "contradiction" or getattr(record, "status", "") == "contradicted"),
+    ]
+    lines: list[str] = []
+    for label, predicate in groups:
+        matches = [record for record in records if predicate(record)][:6]
+        if not matches:
+            continue
+        lines.append(label + ":")
+        for record in matches:
+            timing = f" ({getattr(record, 'occurredAtText', None)})" if getattr(record, "occurredAtText", None) else ""
+            lines.append(
+                f"- [{getattr(record, 'status', 'proposed')}/{getattr(record, 'type', 'fact')}]{timing} "
+                f"{getattr(record, 'title', 'Continuity record')}: {_compact_context_text(getattr(record, 'body', ''), 220)}"
+            )
+    if not lines:
+        return ""
+    return "Continuity context (separate from rules citations and campaign memory citations):\n" + "\n".join(lines)
+
+
+def _compact_context_text(value: Any, max_length: int) -> str:
+    compact = re.sub(r"\s+", " ", str(value or "")).strip()
+    return compact if len(compact) <= max_length else compact[:max_length].rstrip() + "..."
 
 
 def _normalize_prompt_suggestion_mode(value: Any) -> str | None:

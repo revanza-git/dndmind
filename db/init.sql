@@ -144,6 +144,64 @@ CREATE TABLE rules_chunks (
   CONSTRAINT rules_chunks_document_chunk_key UNIQUE (document_id, chunk_index)
 );
 
+CREATE TABLE rules_entities (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  source_id uuid NOT NULL REFERENCES rules_sources(id) ON DELETE CASCADE,
+  ruleset text NOT NULL,
+  version text NOT NULL,
+  entity_type text NOT NULL,
+  name text NOT NULL,
+  slug text NOT NULL,
+  summary text NOT NULL DEFAULT '',
+  body text NOT NULL DEFAULT '',
+  source_path text NULL,
+  source_heading text NULL,
+  source_chunk_id uuid NULL REFERENCES rules_chunks(id) ON DELETE SET NULL,
+  metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT rules_entities_ruleset_version_type_slug_key UNIQUE (ruleset, version, entity_type, slug)
+);
+
+CREATE TABLE rules_monsters (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  source_id uuid NOT NULL REFERENCES rules_sources(id) ON DELETE CASCADE,
+  ruleset text NOT NULL,
+  version text NOT NULL,
+  slug text NOT NULL,
+  name text NOT NULL,
+  size text NULL,
+  type text NULL,
+  subtype text NULL,
+  alignment text NULL,
+  armor_class int NULL,
+  hit_points int NULL,
+  hit_dice text NULL,
+  speed jsonb NOT NULL DEFAULT '{}'::jsonb,
+  ability_scores jsonb NOT NULL DEFAULT '{}'::jsonb,
+  saving_throws jsonb NOT NULL DEFAULT '{}'::jsonb,
+  skills jsonb NOT NULL DEFAULT '{}'::jsonb,
+  damage_vulnerabilities jsonb NOT NULL DEFAULT '[]'::jsonb,
+  damage_resistances jsonb NOT NULL DEFAULT '[]'::jsonb,
+  damage_immunities jsonb NOT NULL DEFAULT '[]'::jsonb,
+  condition_immunities jsonb NOT NULL DEFAULT '[]'::jsonb,
+  senses jsonb NOT NULL DEFAULT '{}'::jsonb,
+  languages text NULL,
+  challenge_rating text NULL,
+  xp int NULL,
+  proficiency_bonus int NULL,
+  traits jsonb NOT NULL DEFAULT '[]'::jsonb,
+  actions jsonb NOT NULL DEFAULT '[]'::jsonb,
+  reactions jsonb NOT NULL DEFAULT '[]'::jsonb,
+  legendary_actions jsonb NOT NULL DEFAULT '[]'::jsonb,
+  source_path text NULL,
+  source_chunk_id uuid NULL REFERENCES rules_chunks(id) ON DELETE SET NULL,
+  metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT rules_monsters_ruleset_version_slug_key UNIQUE (ruleset, version, slug)
+);
+
 CREATE TABLE ai_conversations (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   campaign_id uuid NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -275,6 +333,12 @@ CREATE TABLE combatants (
   armor_class int NULL,
   conditions jsonb NOT NULL DEFAULT '[]'::jsonb,
   concentrating boolean NOT NULL DEFAULT false,
+  concentration_effect text NULL,
+  concentration_status text NOT NULL DEFAULT 'none',
+  concentration_ended_at timestamptz NULL,
+  death_save_successes int NULL,
+  death_save_failures int NULL,
+  death_save_state text NULL,
   notes text NULL,
   source_type text NULL,
   source_id uuid NULL,
@@ -282,7 +346,13 @@ CREATE TABLE combatants (
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT combatants_type_check CHECK (combatant_type IN ('pc', 'npc', 'monster')),
-  CONSTRAINT combatants_conditions_array_check CHECK (jsonb_typeof(conditions) = 'array')
+  CONSTRAINT combatants_conditions_array_check CHECK (jsonb_typeof(conditions) = 'array'),
+  CONSTRAINT combatants_concentration_status_check CHECK (concentration_status IN ('none', 'active', 'ended', 'broken')),
+  CONSTRAINT combatants_death_saves_check CHECK (
+    (death_save_successes IS NULL OR death_save_successes BETWEEN 0 AND 3)
+    AND (death_save_failures IS NULL OR death_save_failures BETWEEN 0 AND 3)
+    AND (death_save_state IS NULL OR death_save_state IN ('dying', 'stable', 'dead'))
+  )
 );
 
 ALTER TABLE encounters
@@ -317,6 +387,32 @@ CREATE TABLE hooks (
   CONSTRAINT hooks_status_check CHECK (status IN ('open', 'rumor', 'lead', 'active', 'resolved', 'dropped'))
 );
 
+CREATE TABLE continuity_records (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  campaign_id uuid NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  client_owner_id text NOT NULL DEFAULT 'dndmind-demo-client',
+  type text NOT NULL,
+  title text NOT NULL,
+  body text NOT NULL,
+  status text NOT NULL DEFAULT 'proposed',
+  occurred_at_text text NULL,
+  session_id uuid NULL REFERENCES sessions(id) ON DELETE SET NULL,
+  related_entity_type text NULL,
+  related_entity_id uuid NULL,
+  source_type text NOT NULL DEFAULT 'manual',
+  source_ref text NULL,
+  confidence numeric NULL,
+  tags text[] NOT NULL DEFAULT ARRAY[]::text[],
+  metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  archived_at timestamptz NULL,
+  CONSTRAINT continuity_records_type_check CHECK (type IN ('fact', 'timeline_event', 'hook', 'rumor', 'theory', 'faction_development', 'retcon', 'contradiction')),
+  CONSTRAINT continuity_records_status_check CHECK (status IN ('proposed', 'canon', 'contradicted', 'resolved', 'archived')),
+  CONSTRAINT continuity_records_source_type_check CHECK (source_type IN ('manual', 'chat', 'session_summary', 'structured_card', 'import')),
+  CONSTRAINT continuity_records_confidence_check CHECK (confidence IS NULL OR (confidence >= 0 AND confidence <= 1))
+);
+
 CREATE INDEX idx_sessions_campaign_id ON sessions(campaign_id);
 CREATE INDEX idx_campaigns_archived_at ON campaigns(archived_at);
 CREATE INDEX idx_sessions_campaign_client_owner ON sessions(campaign_id, client_owner_id);
@@ -340,6 +436,13 @@ CREATE INDEX idx_rules_chunks_embedding_cosine
   ON rules_chunks USING ivfflat (embedding vector_cosine_ops)
   WITH (lists = 32)
   WHERE embedding IS NOT NULL;
+CREATE INDEX idx_rules_entities_source_id ON rules_entities(source_id);
+CREATE INDEX idx_rules_entities_lookup ON rules_entities(ruleset, version, entity_type, slug);
+CREATE INDEX idx_rules_entities_search ON rules_entities USING gin (to_tsvector('english', name || ' ' || summary || ' ' || body));
+CREATE INDEX idx_rules_monsters_source_id ON rules_monsters(source_id);
+CREATE INDEX idx_rules_monsters_lookup ON rules_monsters(ruleset, version, slug);
+CREATE INDEX idx_rules_monsters_filters ON rules_monsters(ruleset, version, type, size, challenge_rating);
+CREATE INDEX idx_rules_monsters_search ON rules_monsters USING gin (to_tsvector('english', name || ' ' || COALESCE(type, '') || ' ' || COALESCE(subtype, '')));
 CREATE INDEX idx_ai_conversations_campaign_id ON ai_conversations(campaign_id);
 CREATE INDEX idx_ai_messages_conversation_id ON ai_messages(conversation_id);
 CREATE INDEX idx_ai_tool_calls_conversation_id ON ai_tool_calls(conversation_id);
@@ -362,6 +465,8 @@ CREATE INDEX idx_locations_campaign_client_owner ON locations(campaign_id, clien
 CREATE INDEX idx_encounters_campaign_client_owner ON encounters(campaign_id, client_owner_id);
 CREATE INDEX idx_memory_events_campaign_client_owner ON memory_events(campaign_id, client_owner_id);
 CREATE INDEX idx_hooks_campaign_client_owner ON hooks(campaign_id, client_owner_id, status);
+CREATE INDEX idx_continuity_records_campaign_client_owner ON continuity_records(campaign_id, client_owner_id, status, type, archived_at);
+CREATE INDEX idx_continuity_records_related_entity ON continuity_records(campaign_id, client_owner_id, related_entity_type, related_entity_id);
 
 CREATE OR REPLACE FUNCTION set_updated_at()
 RETURNS trigger AS $$
@@ -370,6 +475,28 @@ BEGIN
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION monster_cr_sort_key(cr text)
+RETURNS double precision AS $$
+DECLARE
+  clean text := regexp_replace(COALESCE(cr, ''), '[^0-9/]', '', 'g');
+  parts text[];
+BEGIN
+  IF clean = '' THEN
+    RETURN 999;
+  END IF;
+  IF position('/' in clean) > 0 THEN
+    parts := string_to_array(clean, '/');
+    IF array_length(parts, 1) = 2 AND parts[2]::double precision <> 0 THEN
+      RETURN parts[1]::double precision / parts[2]::double precision;
+    END IF;
+    RETURN 999;
+  END IF;
+  RETURN clean::double precision;
+EXCEPTION WHEN others THEN
+  RETURN 999;
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
 
 CREATE TRIGGER campaigns_updated_at
 BEFORE UPDATE ON campaigns
@@ -401,6 +528,16 @@ BEFORE UPDATE ON locations
 FOR EACH ROW
 EXECUTE FUNCTION set_updated_at();
 
+CREATE TRIGGER rules_entities_updated_at
+BEFORE UPDATE ON rules_entities
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+CREATE TRIGGER rules_monsters_updated_at
+BEFORE UPDATE ON rules_monsters
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
 CREATE TRIGGER encounters_updated_at
 BEFORE UPDATE ON encounters
 FOR EACH ROW
@@ -418,6 +555,11 @@ EXECUTE FUNCTION set_updated_at();
 
 CREATE TRIGGER hooks_updated_at
 BEFORE UPDATE ON hooks
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+CREATE TRIGGER continuity_records_updated_at
+BEFORE UPDATE ON continuity_records
 FOR EACH ROW
 EXECUTE FUNCTION set_updated_at();
 
@@ -603,5 +745,83 @@ VALUES
     'active',
     'npc',
     'Captain Vey',
+    '{"source":"demo_seed"}'
+  );
+
+INSERT INTO continuity_records (campaign_id, type, title, body, status, occurred_at_text, session_id, related_entity_type, source_type, source_ref, confidence, tags, metadata)
+VALUES
+  (
+    '11111111-1111-1111-1111-111111111111',
+    'timeline_event',
+    'Captain Vey betrays the party',
+    'Captain Vey sold the old royal map to the Ashen Knives and escaped through the smuggler tunnel beneath Blackwater Mine.',
+    'canon',
+    'Session 1',
+    '22222222-2222-2222-2222-222222222222',
+    'npc',
+    'manual',
+    'demo_seed',
+    1.0,
+    ARRAY['captain vey', 'ashen knives', 'blackwater mine'],
+    '{"source":"demo_seed"}'
+  ),
+  (
+    '11111111-1111-1111-1111-111111111111',
+    'fact',
+    'The Dawn Shard reacts to the bronze door',
+    'Orren Vale recovered the Dawn Shard, and it pulsed when brought near the sealed bronze door under Blackwater Mine.',
+    'canon',
+    'Session 1',
+    '22222222-2222-2222-2222-222222222222',
+    'location',
+    'manual',
+    'demo_seed',
+    1.0,
+    ARRAY['dawn shard', 'blackwater mine'],
+    '{"source":"demo_seed"}'
+  ),
+  (
+    '11111111-1111-1111-1111-111111111111',
+    'hook',
+    'Who funded Captain Vey?',
+    'The party knows Vey sold the map, but not who paid for the betrayal.',
+    'proposed',
+    'After Session 1',
+    '22222222-2222-2222-2222-222222222222',
+    'quest',
+    'manual',
+    'demo_seed',
+    0.8,
+    ARRAY['captain vey', 'betrayal'],
+    '{"source":"demo_seed"}'
+  ),
+  (
+    '11111111-1111-1111-1111-111111111111',
+    'rumor',
+    'Ashen Knives watchers are inside Eldermire',
+    'A black feather at the Silver Lantern Inn points toward Ashen Knives observers, but no watcher has been confirmed.',
+    'proposed',
+    'After Session 1',
+    '22222222-2222-2222-2222-222222222222',
+    'faction',
+    'manual',
+    'demo_seed',
+    0.55,
+    ARRAY['ashen knives', 'silver lantern inn'],
+    '{"source":"demo_seed"}'
+  ),
+  (
+    '11111111-1111-1111-1111-111111111111',
+    'theory',
+    'The bronze door may seal an old shrine',
+    'One possible explanation is that the bronze door opens an old shrine, but this has not been established.',
+    'proposed',
+    'After Session 1',
+    '22222222-2222-2222-2222-222222222222',
+    'location',
+    'manual',
+    'demo_seed',
+    0.35,
+    ARRAY['blackwater mine', 'bronze door'],
     '{"source":"demo_seed"}'
   );
